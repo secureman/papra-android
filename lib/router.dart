@@ -5,8 +5,6 @@ import 'package:go_router/go_router.dart';
 import 'core/network/models.dart';
 import 'features/auth/auth_controller.dart';
 import 'features/auth/auth_state.dart';
-import 'features/auth/screens/login_screen.dart';
-import 'features/auth/screens/org_picker_screen.dart';
 import 'features/backups/backup_destination_screen.dart';
 import 'features/backups/backups_screen.dart';
 import 'features/backups/restore_progress_screen.dart';
@@ -59,8 +57,6 @@ final routerProvider = Provider<GoRouter>((ref) {
     },
     routes: [
       GoRoute(path: '/splash', builder: (context, state) => const SplashScreen()),
-      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
-      GoRoute(path: '/orgs', builder: (context, state) => const OrgPickerScreen()),
       GoRoute(
         path: '/offline',
         builder: (context, state) => const OfflineHomeScreen(),

@@ -37,7 +37,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.secureman.papra"
+        applicationId = "dev.secureman.papra.offline"
         minSdk = 28
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
