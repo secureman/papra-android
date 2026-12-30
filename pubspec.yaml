@@ -51,10 +51,8 @@ dependencies:
     git:
       url: https://github.com/arrrrny/tesseract_ocr
       ref: 275a7f8b26ddef455a9e65df8f63cbfa7a44bbff
-  cunning_document_scanner:
-    git:
-      url: https://github.com/vicajilau/cunning_document_scanner
-      ref: 994138ee798a2808d65d0224c34c452793c95f3f
+  image_picker: ^1.1.2
+  pdf: ^3.11.0
   url_launcher: ^6.3.2
   cryptography: ^2.9.0
 

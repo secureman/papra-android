@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
 
-import 'package:cunning_document_scanner/cunning_document_scanner.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:pdf/widgets.dart' as pw;
 import 'package:go_router/go_router.dart';
 
 import '../../core/network/api_exception.dart';
@@ -588,18 +592,58 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
     await _importFile(path, file.name);
   }
 
+  /// Photographs pages with the phone's own camera app and imports them as
+  /// one PDF. Works without Google Play services.
   Future<void> _scanDocument() async {
-    final String? path;
+    final pages = <Uint8List>[];
     try {
-      final result = await CunningDocumentScanner.scanDocuments(output: ScanOutput.pdf);
-      path = result?.pdf;
+      while (true) {
+        final photo = await ImagePicker().pickImage(
+          source: ImageSource.camera,
+          maxWidth: 2500,
+          maxHeight: 2500,
+          imageQuality: 90,
+        );
+        if (photo == null) break;
+        pages.add(await photo.readAsBytes());
+        if (!mounted) return;
+        final more = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) => AlertDialog(
+            title: Text('${pages.length} page(s) captured'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: const Text('Add page'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text('Done'),
+              ),
+            ],
+          ),
+        );
+        if (more != true) break;
+      }
+      if (pages.isEmpty || !mounted) return;
+
+      final pdf = pw.Document();
+      for (final bytes in pages) {
+        pdf.addPage(pw.Page(
+          margin: pw.EdgeInsets.zero,
+          build: (context) => pw.Center(child: pw.Image(pw.MemoryImage(bytes))),
+        ));
+      }
+      final stamp = DateTime.now().toIso8601String().substring(0, 19).replaceAll(':', '-');
+      final file = File('${(await getTemporaryDirectory()).path}/Scan $stamp.pdf');
+      await file.writeAsBytes(await pdf.save(), flush: true);
+      if (!mounted) return;
+      await _importFile(file.path, 'Scan $stamp.pdf');
+      await file.delete();
     } catch (_) {
-      _showSnack('Could not open the scanner.');
-      return;
+      _showSnack('Could not scan the document.');
     }
-    if (path == null || !mounted) return;
-    final stamp = DateTime.now().toIso8601String().substring(0, 19).replaceAll(':', '-');
-    await _importFile(path, 'Scan $stamp.pdf');
   }
 
   Future<void> _importFile(String path, String fileName) async {
