@@ -27,7 +27,19 @@ Future<Database> openLocalDatabase(String path, {DatabaseFactory? factory}) {
             search_text TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT,
-            deleted_at TEXT
+            deleted_at TEXT,
+            sha256 TEXT NOT NULL,
+            indexed INTEGER NOT NULL DEFAULT 0
+          )''');
+        await db.execute('''
+          CREATE TABLE tagging_rules (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT,
+            enabled INTEGER NOT NULL,
+            match_mode TEXT NOT NULL,
+            conditions TEXT NOT NULL,
+            tag_ids TEXT NOT NULL
           )''');
         await db.execute('''
           CREATE TABLE tags (

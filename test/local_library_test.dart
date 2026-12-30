@@ -1,8 +1,11 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:papra_android/core/local/backup_writer.dart';
 import 'package:papra_android/core/local/local_library.dart';
 import 'package:papra_android/core/local/search_text.dart';
+import 'package:papra_android/core/network/models.dart';
+import 'package:papra_android/features/offline/backup_decoder.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -11,9 +14,12 @@ void main() {
   late Directory root;
   late LocalLibrary library;
 
+  Future<String> fakeExtract(String path, String mimeType) => File(path).readAsString();
+
   setUp(() async {
     root = await Directory.systemTemp.createTemp('papra_library');
-    library = await LocalLibrary.open(root, factory: databaseFactoryFfi);
+    library = await LocalLibrary.open(root,
+        factory: databaseFactoryFfi, extract: fakeExtract);
   });
 
   tearDown(() async {
@@ -23,7 +29,9 @@ void main() {
 
   Future<String> import(String name, String text, {String? folderId}) async {
     final source = File('${root.path}/source_$name')..writeAsStringSync(text);
-    return library.importFile(source.path, name, folderId: folderId);
+    final id = await library.importFile(source.path, name, folderId: folderId);
+    await library.idle;
+    return id;
   }
 
   test('search folds Arabic and French spelling variants', () {
@@ -70,5 +78,48 @@ void main() {
     await library.deleteFolder(outer.id, force: true);
     expect(await library.listFolders(), isEmpty);
     expect((await library.getDocument(id))!.isDeleted, isTrue);
+  });
+
+  test('tagging rules apply on import', () async {
+    await library.createTag('School', '#ff0000', null);
+    final tag = (await library.listTags()).single;
+    await library.createTaggingRule(
+      name: 'exams',
+      enabled: true,
+      matchMode: 'all',
+      conditions: const [
+        PapraTaggingCondition(field: 'content', operator: 'contains', value: 'امتحان'),
+      ],
+      tagIds: [tag.id],
+    );
+    final match = await import('a.txt', 'إمتحان الفصل الأول');
+    final other = await import('b.txt', 'shopping');
+    expect((await library.getDocument(match))!.tags.single.name, 'School');
+    expect((await library.getDocument(other))!.tags, isEmpty);
+  });
+
+  test('backup round trip keeps folders and tags, skipping duplicates', () async {
+    await library.createFolder('School', null);
+    final folder = (await library.listFolders()).single;
+    final id = await import('نقاط.txt', 'grades', folderId: folder.id);
+    await library.createTag('Marks', '#00ff00', null);
+    await library.addTag(id, (await library.listTags()).single.id);
+
+    final key = generateBackupKey();
+    final file = File('${root.path}/test.papra-backup')
+      ..writeAsBytesSync(await library.exportBackup(key));
+    final target = Directory('${root.path}/extracted');
+    final manifest = await extractBackupToDirectory(
+        sourcePath: file.path, hexKek: key, targetDir: target.path);
+
+    final second = await LocalLibrary.open(Directory('${root.path}/second'),
+        factory: databaseFactoryFfi, extract: fakeExtract);
+    expect(await second.importExtractedBackup(manifest, target), (imported: 1, skipped: 0));
+    expect(await second.importExtractedBackup(manifest, target), (imported: 0, skipped: 1));
+    final restored = (await second.listDocuments()).documents.single;
+    expect(restored.name, 'نقاط.txt');
+    expect(restored.tags.single.name, 'Marks');
+    expect((await second.listFolders()).single.name, 'School');
+    await second.close();
   });
 }

@@ -13,6 +13,7 @@ import 'features/documents/documents_screen.dart';
 import 'features/documents/pdf_viewer_screen.dart';
 import 'features/folders/folders_screen.dart';
 import 'features/intake_emails/intake_emails_screen.dart';
+import 'features/library_backup/library_backup_screen.dart';
 import 'features/offline/offline_home_screen.dart';
 import 'features/offline/screens/offline_document_detail_screen.dart';
 import 'features/settings/settings_screen.dart';
@@ -74,6 +75,10 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/trash',
         builder: (context, state) => const TrashScreen(),
+      ),
+      GoRoute(
+        path: '/library-backup',
+        builder: (context, state) => const LibraryBackupScreen(),
       ),
       GoRoute(
         path: '/tagging-rules',

@@ -20,6 +20,59 @@ class LocalApiClient implements ApiClient {
     return LocalLibrary.open(Directory('${docs.path}/library'));
   }
 
+  /// Used by the backup screen for operations the server API doesn't have.
+  Future<T> withLibrary<T>(Future<T> Function(LocalLibrary library) fn) => _run(fn);
+
+  @override
+  Future<List<PapraTaggingRule>> listTaggingRules() => _run((l) => l.listTaggingRules());
+
+  @override
+  Future<void> createTaggingRule({
+    required String name,
+    String? description,
+    required bool enabled,
+    String conditionMatchMode = 'all',
+    required List<PapraTaggingCondition> conditions,
+    required List<String> tagIds,
+  }) =>
+      _run((l) => l.createTaggingRule(
+            name: name,
+            description: description,
+            enabled: enabled,
+            matchMode: conditionMatchMode,
+            conditions: conditions,
+            tagIds: tagIds,
+          ));
+
+  @override
+  Future<void> updateTaggingRule(
+    String ruleId, {
+    String? name,
+    String? description,
+    bool? enabled,
+    String? conditionMatchMode,
+    List<PapraTaggingCondition>? conditions,
+    List<String>? tagIds,
+  }) =>
+      _run((l) => l.updateTaggingRule(
+            ruleId,
+            name: name,
+            description: description,
+            enabled: enabled,
+            matchMode: conditionMatchMode,
+            conditions: conditions,
+            tagIds: tagIds,
+          ));
+
+  @override
+  Future<void> deleteTaggingRule(String ruleId) => _run((l) => l.deleteTaggingRule(ruleId));
+
+  @override
+  Future<String> applyTaggingRuleToExisting(String ruleId) => _run((l) async {
+        await l.applyRuleToExisting(ruleId);
+        return '';
+      });
+
   Future<T> _run<T>(Future<T> Function(LocalLibrary library) fn) async {
     try {
       return await fn(await (_library ??= _open()));
@@ -152,8 +205,7 @@ class LocalApiClient implements ApiClient {
   @override
   Future<List<PapraCustomProperty>> listCustomProperties() async => const [];
 
-  /// Server-only features (sharing, intake emails, tagging rules, server
-  /// backups) are hidden from the UI; calling one reports that plainly.
+  /// Server-only features (sharing, intake emails, server backups) are hidden from the UI; calling one reports that plainly.
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw const PapraApiException(message: 'Not available in the offline app yet.');

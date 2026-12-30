@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cunning_document_scanner/cunning_document_scanner.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -584,7 +585,26 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
       _showSnack('Could not access the selected file.');
       return;
     }
-    final fileName = file.name;
+    await _importFile(path, file.name);
+  }
+
+  Future<void> _scanDocument() async {
+    final String? path;
+    try {
+      final result = await CunningDocumentScanner.scanDocuments(output: ScanOutput.pdf);
+      path = result?.pdf;
+    } catch (_) {
+      _showSnack('Could not open the scanner.');
+      return;
+    }
+    if (path == null || !mounted) return;
+    final stamp = DateTime.now().toIso8601String().substring(0, 19).replaceAll(':', '-');
+    await _importFile(path, 'Scan $stamp.pdf');
+  }
+
+  Future<void> _importFile(String path, String fileName) async {
+    final client = ref.read(apiClientProvider);
+    if (client == null) return;
     final folderId = _currentFolderId;
 
     final progress = ValueNotifier<double>(0);
@@ -595,7 +615,7 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
         builder: (context) => ValueListenableBuilder<double>(
           valueListenable: progress,
           builder: (context, value, child) => AlertDialog(
-            title: const Text('Uploading…'),
+            title: const Text('Importing…'),
             content: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -625,7 +645,7 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
       );
       if (mounted) {
         Navigator.of(context, rootNavigator: true).pop();
-        _showSnack('Uploaded “$fileName”.');
+        _showSnack('Imported “$fileName”.');
         _load(showLoader: false);
       }
     } on PapraApiException catch (e) {
@@ -745,10 +765,24 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
     _offlinePinned = ref.watch(offlineDocumentsProvider);
 
     return Scaffold(
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _uploadDocument,
-        icon: const Icon(Icons.upload_file_outlined),
-        label: const Text('Upload'),
+      floatingActionButton: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          FloatingActionButton.small(
+            heroTag: 'scan',
+            tooltip: 'Scan a document',
+            onPressed: _scanDocument,
+            child: const Icon(Icons.document_scanner_outlined),
+          ),
+          const SizedBox(height: 12),
+          FloatingActionButton.extended(
+            heroTag: 'import',
+            onPressed: _uploadDocument,
+            icon: const Icon(Icons.upload_file_outlined),
+            label: const Text('Import'),
+          ),
+        ],
       ),
       body: Column(
         children: [

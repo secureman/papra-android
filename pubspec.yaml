@@ -46,6 +46,14 @@ dependencies:
   file_picker: ^12.0.0
   sqflite: ^2.4.2
   path: ^1.9.0
+  tesseract_ocr:
+    git:
+      url: https://github.com/arrrrny/tesseract_ocr
+      ref: 275a7f8b26ddef455a9e65df8f63cbfa7a44bbff
+  cunning_document_scanner:
+    git:
+      url: https://github.com/vicajilau/cunning_document_scanner
+      ref: 994138ee798a2808d65d0224c34c452793c95f3f
   url_launcher: ^6.3.2
   cryptography: ^2.9.0
 
@@ -75,6 +83,8 @@ flutter:
 
   assets:
     - assets/brand/
+    - assets/tessdata/
+    - assets/tessdata_config.json
 
   # To add assets to your application, add an assets section, like this:
   # assets:

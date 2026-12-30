@@ -1,29 +1,98 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../network/models.dart';
+import 'backup_writer.dart';
 import 'local_database.dart';
 import 'search_text.dart';
+import 'tagging.dart';
+import 'text_extractor.dart';
 
 /// The on-device document library: SQLite for metadata, plain files for the
 /// originals (stored as `files/<documentId>`).
 class LocalLibrary {
-  LocalLibrary._(this._db, this._filesDir);
+  LocalLibrary._(this._db, this._filesDir, this._extract);
 
   final Database _db;
   final Directory _filesDir;
+  final TextExtractor _extract;
 
-  static Future<LocalLibrary> open(Directory root, {DatabaseFactory? factory}) async {
+  Future<void> _indexing = Future.value();
+
+  /// Completes when every queued document has had its text extracted.
+  Future<void> get idle => _indexing;
+
+  static Future<LocalLibrary> open(
+    Directory root, {
+    DatabaseFactory? factory,
+    TextExtractor extract = extractDocumentText,
+  }) async {
     final files = Directory(p.join(root.path, 'files'));
     await files.create(recursive: true);
     final db = await openLocalDatabase(p.join(root.path, 'library.db'), factory: factory);
-    return LocalLibrary._(db, files);
+    final library = LocalLibrary._(db, files, extract);
+    // Finish anything interrupted by the app being closed.
+    for (final row in await db.query('documents', columns: ['id'], where: 'indexed = 0')) {
+      library._queueIndexing(row['id']! as String);
+    }
+    return library;
   }
 
-  Future<void> close() => _db.close();
+  Future<void> close() async {
+    await _indexing;
+    await _db.close();
+  }
+
+  /// One document at a time: OCR is heavy on a phone.
+  void _queueIndexing(String id) {
+    _indexing = _indexing.then((_) => _index(id)).catchError((Object _) {});
+  }
+
+  Future<void> _index(String id) async {
+    final document = await getDocument(id);
+    if (document == null) return;
+    var content = document.content;
+    var status = 1;
+    if (content.isEmpty) {
+      try {
+        content = await _extract(_fileFor(id).path, document.mimeType);
+      } catch (_) {
+        status = 2; // Unreadable: keep the file, search by name only.
+      }
+    }
+    // Re-read: the document may have been renamed while OCR was running.
+    final current = await getDocument(id);
+    if (current == null) return;
+    await _db.update(
+      'documents',
+      {
+        'content': content,
+        'search_text': normalizeForSearch('${current.name}\n$content'),
+        'indexed': status,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    for (final rule in await listTaggingRules()) {
+      if (rule.enabled) await _applyRule(rule, id, current.name, content);
+    }
+  }
+
+  Future<String> _hashOf(File file) async {
+    final sink = Sha256().newHashSink();
+    await for (final chunk in file.openRead()) {
+      sink.add(chunk);
+    }
+    sink.close();
+    final hash = await sink.hash();
+    return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
 
   File _fileFor(String id) => File(p.join(_filesDir.path, id));
 
@@ -43,31 +112,23 @@ class LocalLibrary {
   Future<String> importFile(String sourcePath, String fileName, {String? folderId}) async {
     final id = _newId('doc');
     final stored = await File(sourcePath).copy(_fileFor(id).path);
-    final mimeType = mimeTypeFor(fileName);
     try {
-      var content = '';
-      if (mimeType.startsWith('text/')) {
-        try {
-          content = await stored.readAsString();
-        } on FileSystemException {
-          // Not valid UTF-8: keep the file, index the name only.
-        }
-      }
       await _db.insert('documents', {
         'id': id,
         'name': fileName,
         'file_name': fileName,
-        'mime_type': mimeType,
+        'mime_type': mimeTypeFor(fileName),
         'size': await stored.length(),
         'folder_id': folderId,
-        'content': content,
-        'search_text': normalizeForSearch('$fileName\n$content'),
+        'search_text': normalizeForSearch(fileName),
+        'sha256': await _hashOf(stored),
         'created_at': _now(),
       });
     } catch (_) {
       await stored.delete();
       rethrow;
     }
+    _queueIndexing(id);
     return id;
   }
 
@@ -313,6 +374,253 @@ class LocalLibrary {
       );
       await txn.delete('folders', where: 'id = ?', whereArgs: [id]);
     });
+  }
+
+  // ── Tagging rules ─────────────────────────────────────────────────────────
+
+  Future<List<PapraTaggingRule>> listTaggingRules() async => [
+        for (final row in await _db.query('tagging_rules', orderBy: 'name COLLATE NOCASE'))
+          PapraTaggingRule(
+            id: row['id']! as String,
+            name: row['name']! as String,
+            description: row['description'] as String?,
+            enabled: row['enabled'] == 1,
+            conditionMatchMode: row['match_mode']! as String,
+            conditions: [
+              for (final c in jsonDecode(row['conditions']! as String) as List)
+                PapraTaggingCondition.fromJson(Map<String, dynamic>.from(c as Map)),
+            ],
+            tagIds: List<String>.from(jsonDecode(row['tag_ids']! as String) as List),
+          ),
+      ];
+
+  Future<void> createTaggingRule({
+    required String name,
+    String? description,
+    required bool enabled,
+    required String matchMode,
+    required List<PapraTaggingCondition> conditions,
+    required List<String> tagIds,
+  }) =>
+      _db.insert('tagging_rules', {
+        'id': _newId('tr'),
+        'name': name,
+        'description': description,
+        'enabled': enabled ? 1 : 0,
+        'match_mode': matchMode,
+        'conditions': jsonEncode([for (final c in conditions) c.toJson()]),
+        'tag_ids': jsonEncode(tagIds),
+      });
+
+  Future<void> updateTaggingRule(
+    String id, {
+    String? name,
+    String? description,
+    bool? enabled,
+    String? matchMode,
+    List<PapraTaggingCondition>? conditions,
+    List<String>? tagIds,
+  }) async {
+    final values = <String, Object?>{
+      'name': ?name,
+      'description': ?description,
+      if (enabled != null) 'enabled': enabled ? 1 : 0,
+      'match_mode': ?matchMode,
+      if (conditions != null) 'conditions': jsonEncode([for (final c in conditions) c.toJson()]),
+      if (tagIds != null) 'tag_ids': jsonEncode(tagIds),
+    };
+    if (values.isEmpty) return;
+    await _db.update('tagging_rules', values, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<void> deleteTaggingRule(String id) =>
+      _db.delete('tagging_rules', where: 'id = ?', whereArgs: [id]);
+
+  Future<void> applyRuleToExisting(String ruleId) async {
+    final rule = (await listTaggingRules()).firstWhere((r) => r.id == ruleId);
+    final rows = await _db.query('documents',
+        columns: ['id', 'name', 'content'], where: 'deleted_at IS NULL');
+    for (final row in rows) {
+      await _applyRule(
+          rule, row['id']! as String, row['name']! as String, row['content']! as String);
+    }
+  }
+
+  Future<void> _applyRule(PapraTaggingRule rule, String id, String name, String content) async {
+    if (!ruleMatches(rule, name: name, content: content)) return;
+    final existing = {for (final tag in await listTags()) tag.id};
+    for (final tagId in rule.tagIds) {
+      if (existing.contains(tagId)) await addTag(id, tagId);
+    }
+  }
+
+  // ── Backup ────────────────────────────────────────────────────────────────
+
+  List<String> _folderPath(String? id, Map<String, PapraFolder> folders) {
+    final path = <String>[];
+    for (var f = folders[id]; f != null; f = folders[f.parentId]) {
+      path.insert(0, f.name);
+    }
+    return path;
+  }
+
+  /// Everything outside the trash, encrypted with [hexKek].
+  Future<Uint8List> exportBackup(String hexKek) async {
+    await idle;
+    final folders = {for (final f in await listFolders()) f.id: f};
+    final tags = {for (final t in await listTags()) t.id: t};
+    final rows = await _db.query('documents', where: 'deleted_at IS NULL');
+    final files = <String, String>{};
+    final documents = <Map<String, dynamic>>[];
+    for (final document in await _toDocuments(rows)) {
+      final row = rows.firstWhere((r) => r['id'] == document.id);
+      final fileName = row['file_name']! as String;
+      var safe = fileName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      if (safe.length > 50) safe = safe.substring(safe.length - 50);
+      files['files/${document.id}-${safe.replaceAll('..', '_')}'] = _fileFor(document.id).path;
+      documents.add({
+        'id': document.id,
+        'name': document.name,
+        'originalName': fileName,
+        'mimeType': document.mimeType,
+        'originalSize': document.size,
+        'originalSha256Hash': row['sha256'],
+        'createdAt': document.createdAt,
+        'content': document.content,
+        'folderPath': _folderPath(document.folderId, folders),
+        'tags': [for (final t in document.tags) t.toJson()],
+      });
+    }
+    return buildBackup(
+      hexKek: hexKek,
+      files: files,
+      manifest: {
+        'schemaVersion': 1,
+        'organizationId': 'local',
+        'createdAt': _now(),
+        'documents': documents,
+        'folders': [for (final f in folders.values) _folderPath(f.id, folders)],
+        'taggingRules': [
+          for (final r in await listTaggingRules())
+            {
+              'name': r.name,
+              'description': r.description,
+              'enabled': r.enabled,
+              'conditionMatchMode': r.conditionMatchMode,
+              'conditions': [for (final c in r.conditions) c.toJson()],
+              'tags': [for (final id in r.tagIds) ?tags[id]?.name],
+            },
+        ],
+      },
+    );
+  }
+
+  Future<String?> _ensureFolderPath(List<String> names) async {
+    String? parent;
+    for (final name in names) {
+      final folders = await listFolders();
+      final match = folders.where((f) => f.parentId == parent && f.name == name);
+      if (match.isNotEmpty) {
+        parent = match.first.id;
+      } else {
+        final id = _newId('fld');
+        await _db.insert('folders',
+            {'id': id, 'name': name, 'parent_id': parent, 'created_at': _now()});
+        parent = id;
+      }
+    }
+    return parent;
+  }
+
+  Future<String> _ensureTag(String name, String color, String? description) async {
+    final match = (await listTags()).where((t) => t.name == name);
+    if (match.isNotEmpty) return match.first.id;
+    final id = _newId('tag');
+    await _db.insert(
+        'tags', {'id': id, 'name': name, 'color': color, 'description': description});
+    return id;
+  }
+
+  /// Merges an extracted backup (from this app or the server) into the
+  /// library. Documents whose exact content is already here are skipped.
+  Future<({int imported, int skipped})> importExtractedBackup(
+    Map<String, dynamic> manifest,
+    Directory extracted,
+  ) async {
+    final filesDir = Directory(p.join(extracted.path, 'files'));
+    final files = await filesDir.list().where((e) => e is File).cast<File>().toList();
+    var imported = 0;
+    var skipped = 0;
+
+    for (final path in manifest['folders'] as List? ?? const []) {
+      await _ensureFolderPath(List<String>.from(path as List));
+    }
+    for (final raw in manifest['documents'] as List? ?? const []) {
+      final entry = Map<String, dynamic>.from(raw as Map);
+      final matches = files.where((f) => p.basename(f.path).startsWith('${entry['id']}-'));
+      if (matches.isEmpty) {
+        skipped++;
+        continue;
+      }
+      final file = matches.first;
+      final hash = await _hashOf(file);
+      final duplicate = await _db.query('documents',
+          columns: ['id'], where: 'sha256 = ? AND deleted_at IS NULL', whereArgs: [hash]);
+      if (duplicate.isNotEmpty) {
+        skipped++;
+        continue;
+      }
+      final name = entry['name'] as String? ?? p.basename(file.path);
+      final fileName = entry['originalName'] as String? ?? name;
+      final content = entry['content'] as String? ?? '';
+      final id = _newId('doc');
+      final folderId =
+          await _ensureFolderPath(List<String>.from(entry['folderPath'] as List? ?? const []));
+      await file.copy(_fileFor(id).path);
+      await _db.insert('documents', {
+        'id': id,
+        'name': name,
+        'file_name': fileName,
+        'mime_type': entry['mimeType'] as String? ?? mimeTypeFor(fileName),
+        'size': await file.length(),
+        'folder_id': folderId,
+        'content': content,
+        'search_text': normalizeForSearch('$name\n$content'),
+        'sha256': hash,
+        'created_at': entry['createdAt'] as String? ?? _now(),
+      });
+      for (final t in entry['tags'] as List? ?? const []) {
+        final tag = Map<String, dynamic>.from(t as Map);
+        await addTag(
+          id,
+          await _ensureTag(tag['name'] as String, tag['color'] as String? ?? '#888888',
+              tag['description'] as String?),
+        );
+      }
+      _queueIndexing(id);
+      imported++;
+    }
+
+    final existingRules = {for (final r in await listTaggingRules()) r.name};
+    for (final raw in manifest['taggingRules'] as List? ?? const []) {
+      final rule = Map<String, dynamic>.from(raw as Map);
+      if (existingRules.contains(rule['name'])) continue;
+      await createTaggingRule(
+        name: rule['name'] as String,
+        description: rule['description'] as String?,
+        enabled: rule['enabled'] as bool? ?? true,
+        matchMode: rule['conditionMatchMode'] as String? ?? 'all',
+        conditions: [
+          for (final c in rule['conditions'] as List? ?? const [])
+            PapraTaggingCondition.fromJson(Map<String, dynamic>.from(c as Map)),
+        ],
+        tagIds: [
+          for (final name in rule['tags'] as List? ?? const [])
+            await _ensureTag(name as String, '#888888', null),
+        ],
+      );
+    }
+    return (imported: imported, skipped: skipped);
   }
 
   static String mimeTypeFor(String fileName) =>

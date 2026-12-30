@@ -60,6 +60,22 @@ class HomeShell extends StatelessWidget {
                 },
               ),
               ListTile(
+                leading: const Icon(Icons.rule),
+                title: const Text('Tagging rules'),
+                onTap: () {
+                  Navigator.of(context).pop();
+                  context.push('/tagging-rules');
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.save_alt),
+                title: const Text('Backup & restore'),
+                onTap: () {
+                  Navigator.of(context).pop();
+                  context.push('/library-backup');
+                },
+              ),
+              ListTile(
                 leading: const Icon(Icons.cloud_off_outlined),
                 title: const Text('Open a .papra-backup'),
                 onTap: () {
