@@ -106,19 +106,24 @@ void main() {
     await library.addTag(id, (await library.listTags()).single.id);
 
     final key = generateBackupKey();
-    final file = File('${root.path}/test.papra-backup')
-      ..writeAsBytesSync(await library.exportBackup(key));
+    final binned = await import('old.txt', 'x' * 200000);
+    await library.trashDocument(binned);
+    final file = File('${root.path}/test.papra-backup');
+    await library.exportBackup(key, file.path);
     final target = Directory('${root.path}/extracted');
     final manifest = await extractBackupToDirectory(
         sourcePath: file.path, hexKek: key, targetDir: target.path);
 
     final second = await LocalLibrary.open(Directory('${root.path}/second'),
         factory: databaseFactoryFfi, extract: fakeExtract);
-    expect(await second.importExtractedBackup(manifest, target), (imported: 1, skipped: 0));
-    expect(await second.importExtractedBackup(manifest, target), (imported: 0, skipped: 1));
+    expect(await second.importExtractedBackup(manifest, target), (imported: 2, skipped: 0));
+    expect(await second.importExtractedBackup(manifest, target), (imported: 0, skipped: 2));
     final restored = (await second.listDocuments()).documents.single;
     expect(restored.name, 'نقاط.txt');
     expect(restored.tags.single.name, 'Marks');
+    final trashed = (await second.listDocuments(deleted: true)).documents.single;
+    expect(trashed.name, 'old.txt');
+    expect(trashed.size, 200000);
     expect((await second.listFolders()).single.name, 'School');
     await second.close();
   });

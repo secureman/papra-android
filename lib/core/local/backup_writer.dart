@@ -1,48 +1,79 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
-/// Writes archives in the server's `.papra-backup` layout, so that
-/// `extractBackupToDirectory` can read them back.
-Future<Uint8List> buildBackup({
+import '../storage/gcm_file.dart';
+
+/// Writes [output] in the server's `.papra-backup` layout, streaming every
+/// file through gzip and AES-GCM so memory use doesn't grow with the library.
+Future<void> writeBackup({
   required Map<String, dynamic> manifest,
   required Map<String, String> files,
   required String hexKek,
+  required String output,
 }) async {
-  final tar = BytesBuilder(copy: false);
-  void addEntry(String name, List<int> content) {
-    tar.add(_tarHeader(name, content.length));
-    tar.add(content);
-    tar.add(Uint8List((512 - content.length % 512) % 512));
-  }
-
-  addEntry('manifest.json', utf8.encode(jsonEncode(manifest)));
-  for (final entry in files.entries) {
-    addEntry(entry.key, await File(entry.value).readAsBytes());
-  }
-  tar.add(Uint8List(1024));
-
   final aes = AesGcm.with256bits();
-  final dek = await aes.newSecretKey();
-  final payload = await aes.encrypt(GZipCodec().encode(tar.takeBytes()), secretKey: dek);
+  final dek = await (await aes.newSecretKey()).extractBytes();
   final kek = SecretKey([
     for (var i = 0; i < 64; i += 2) int.parse(hexKek.substring(i, i + 2), radix: 16),
   ]);
-  final wrapped = await aes.encrypt(await dek.extractBytes(), secretKey: kek);
-  final key = utf8.encode(
+  final wrapped = await aes.encrypt(dek, secretKey: kek);
+  final wrappedKey = utf8.encode(
     base64Encode([...wrapped.nonce, ...wrapped.mac.bytes, ...wrapped.cipherText]),
   );
+  final random = Random.secure();
+  final iv = Uint8List.fromList(List.generate(12, (_) => random.nextInt(256)));
+  await _inIsolate(output, wrappedKey, Uint8List.fromList(dek), iv, jsonEncode(manifest), files);
+}
 
-  final out = BytesBuilder(copy: false)
-    ..add((ByteData(4)..setUint32(0, key.length)).buffer.asUint8List())
-    ..add(key)
-    ..add(payload.nonce)
-    ..add(payload.cipherText)
-    ..add(payload.mac.bytes);
-  return out.takeBytes();
+/// Top-level so the isolate closure captures nothing but these values.
+Future<void> _inIsolate(String output, Uint8List wrappedKey, Uint8List dek, Uint8List iv,
+        String manifest, Map<String, String> files) =>
+    Isolate.run(() => _write(output, wrappedKey, dek, iv, manifest, files));
+
+void _write(String output, Uint8List wrappedKey, Uint8List dek, Uint8List iv, String manifest,
+    Map<String, String> files) {
+  final out = File(output).openSync(mode: FileMode.write);
+  try {
+    out.writeFromSync((ByteData(4)..setUint32(0, wrappedKey.length)).buffer.asUint8List());
+    out.writeFromSync(wrappedKey);
+    out.writeFromSync(iv);
+    final encrypted = GcmSink(out, key: dek, iv: iv, encrypt: true);
+    final tar = gzip.encoder.startChunkedConversion(encrypted);
+
+    void pad(int size) => tar.add(Uint8List((512 - size % 512) % 512));
+
+    final manifestBytes = utf8.encode(manifest);
+    tar.add(_tarHeader('manifest.json', manifestBytes.length));
+    tar.add(manifestBytes);
+    pad(manifestBytes.length);
+
+    for (final entry in files.entries) {
+      final source = File(entry.value).openSync();
+      try {
+        final size = source.lengthSync();
+        tar.add(_tarHeader(entry.key, size));
+        var left = size;
+        while (left > 0) {
+          final chunk = source.readSync(min(left, 64 * 1024));
+          if (chunk.isEmpty) throw const FileSystemException('A file changed during backup.');
+          tar.add(chunk);
+          left -= chunk.length;
+        }
+        pad(size);
+      } finally {
+        source.closeSync();
+      }
+    }
+    tar.add(Uint8List(1024));
+    tar.close(); // flushes gzip, then writes the authentication tag
+  } finally {
+    out.closeSync();
+  }
 }
 
 /// A new random 256-bit backup key as 64 hex characters.

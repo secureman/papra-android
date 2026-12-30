@@ -6,6 +6,8 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import '../../core/storage/gcm_file.dart';
+
 /// Decodes Papra `.papra-backup` archives entirely on-device.
 ///
 /// The archive layout matches the fork's server-side packager
@@ -93,7 +95,7 @@ Future<Map<String, dynamic>> extractBackupToDirectory({
     );
     // Generous ceiling so a wedged isolate can never leave the import dialog
     // spinning forever; real imports finish far below this.
-    return await result.future.timeout(const Duration(minutes: 10));
+    return await result.future.timeout(const Duration(hours: 1));
   } on TimeoutException {
     throw const BackupDecodingException('Reading the backup took too long.');
   } on BackupDecodingException {
@@ -121,54 +123,65 @@ class _ImportArgs {
 }
 
 Future<void> _importIsolateEntry(_ImportArgs args) async {
+  File? compressed;
   try {
     args.port.send(const ['stage', 'Reading file…']);
-    final bytes = await File(args.sourcePath).readAsBytes();
-    if (bytes.length < 4) {
-      throw const BackupDecodingException('This file is not a Papra backup.');
-    }
-
-    final (wrappedKey, encryptedPayload) = _parseEnvelope(bytes);
-
-    args.port.send(const ['stage', 'Decrypting…']);
-    Uint8List tarGzBytes;
+    final source = File(args.sourcePath).openSync();
     try {
-      final dek = await _unwrapDek(wrappedKey: wrappedKey, hexKek: args.hexKek);
-      tarGzBytes = await _decryptPayload(encryptedPayload, dek);
-    } catch (_) {
-      throw const BackupDecodingException(
-        'Decryption failed. Check that this is the server key (BACKUPS_KEK) '
-        'and that the backup file is complete.',
-      );
+      final length = source.lengthSync();
+      final wrappedKey = _readWrappedKey(source, length);
+      final payloadStart = source.positionSync();
+      if (length - payloadStart < _ivLength + _tagLength) {
+        throw const BackupDecodingException('The backup payload is truncated.');
+      }
+
+      args.port.send(const ['stage', 'Decrypting…']);
+      final targetDir = Directory(args.targetDir);
+      await targetDir.create(recursive: true);
+      compressed = File('${targetDir.path}/payload.tmp');
+      try {
+        final dek = await _unwrapDek(wrappedKey: wrappedKey, hexKek: args.hexKek);
+        _decryptPayload(source, payloadStart, length, dek, compressed);
+      } on FileSystemException {
+        throw const BackupDecodingException('Not enough space to open this backup.');
+      } catch (_) {
+        throw const BackupDecodingException(
+          'Decryption failed. Check that this is the server key (BACKUPS_KEK) '
+          'and that the backup file is complete.',
+        );
+      }
+    } finally {
+      source.closeSync();
     }
 
     args.port.send(const ['stage', 'Extracting files…']);
-    final targetDir = Directory(args.targetDir);
-    await targetDir.create(recursive: true);
-    final manifest = _extractTar(tarGzBytes, targetDir);
+    final manifest = _extractTar(compressed, Directory(args.targetDir));
     if (manifest == null) {
       throw const BackupDecodingException('This archive is missing its manifest and cannot be opened.');
     }
+
+    // Delete before reporting success: the isolate is killed right after.
+    compressed.deleteSync();
 
     args.port.send({'manifest': manifest});
   } on BackupDecodingException catch (e) {
     args.port.send(['error', e.message]);
   } catch (_) {
     args.port.send(const ['error', 'Something went wrong while reading the backup.']);
+  } finally {
+    if (compressed != null && compressed.existsSync()) compressed.deleteSync();
   }
 }
 
-(String, Uint8List) _parseEnvelope(Uint8List bytes) {
-  final byteData = ByteData.sublistView(bytes);
-  final keyLength = byteData.getUint32(0, Endian.big);
-  if (keyLength == 0 || keyLength > bytes.length - 4) {
+/// Reads `[4-byte length][wrappedKey]`, leaving [source] at the payload.
+String _readWrappedKey(RandomAccessFile source, int length) {
+  if (length < 4) throw const BackupDecodingException('This file is not a Papra backup.');
+  final keyLength = ByteData.sublistView(source.readSync(4)).getUint32(0, Endian.big);
+  if (keyLength == 0 || keyLength > 4096 || keyLength > length - 4) {
     throw const BackupDecodingException('This file is not a Papra backup.');
   }
   try {
-    return (
-      utf8.decode(bytes.sublist(4, 4 + keyLength)),
-      Uint8List.sublistView(bytes, 4 + keyLength),
-    );
+    return utf8.decode(source.readSync(keyLength));
   } catch (_) {
     throw const BackupDecodingException('This file is not a Papra backup.');
   }
@@ -188,143 +201,195 @@ Uint8List _hexToBytes(String hex) {
 
 const int _ivLength = 12;
 const int _tagLength = 16;
+const int _chunkSize = 64 * 1024;
 
 final AesGcm _aesGcm = AesGcm.with256bits();
 
 /// Reverses `wrapWithKek`: base64 → IV | tag | ciphertext, decrypted with the
 /// server-wide KEK to recover the per-backup data key.
 Future<Uint8List> _unwrapDek({required String wrappedKey, required String hexKek}) async {
-  final box = _splitEncrypted(Uint8List.fromList(base64Decode(wrappedKey)));
+  final data = base64Decode(wrappedKey);
   final clear = await _aesGcm.decrypt(
-    SecretBox(box.$3, nonce: box.$1, mac: Mac(box.$2)),
+    SecretBox(
+      data.sublist(_ivLength + _tagLength),
+      nonce: data.sublist(0, _ivLength),
+      mac: Mac(data.sublist(_ivLength, _ivLength + _tagLength)),
+    ),
     secretKey: SecretKey(_hexToBytes(hexKek)),
   );
   return Uint8List.fromList(clear);
 }
 
-/// Reverses `encryptPayload` on the server. Two layouts have existed:
-///   - legacy : [iv][tag][ciphertext]     (old in-RAM builder via shared encrypt())
-///   - current: [iv][ciphertext][tag]      (the streaming producer)
-/// GCM tag verification picks whichever one a file actually uses, so we try the
-/// current layout first and fall back to the legacy one.
-Future<Uint8List> _decryptPayload(Uint8List encrypted, Uint8List key) async {
-  if (encrypted.length < _ivLength + _tagLength) {
-    throw const BackupDecodingException('The backup payload is truncated.');
+/// Streams the decrypted payload into [output]. Two layouts have existed:
+///   - current: [iv][ciphertext][tag]
+///   - legacy : [iv][tag][ciphertext]
+/// The GCM tag check picks whichever one the file actually uses.
+void _decryptPayload(
+  RandomAccessFile source,
+  int start,
+  int end,
+  Uint8List key,
+  File output,
+) {
+  source.setPositionSync(start);
+  final iv = source.readSync(_ivLength);
+
+  void attempt({required bool legacy}) {
+    final out = output.openSync(mode: FileMode.write);
+    try {
+      final sink = GcmSink(out, key: key, iv: iv, encrypt: false);
+      source.setPositionSync(start + _ivLength);
+      final tag = legacy ? source.readSync(_tagLength) : null;
+      var left = end - source.positionSync();
+      while (left > 0) {
+        final chunk = source.readSync(left < _chunkSize ? left : _chunkSize);
+        if (chunk.isEmpty) break;
+        sink.add(chunk);
+        left -= chunk.length;
+      }
+      if (tag != null) sink.add(tag);
+      sink.close();
+    } finally {
+      out.closeSync();
+    }
   }
 
-  Object? firstFailure;
   try {
-    // Current: tag is last.
-    final clear = await _aesGcm.decrypt(
-      SecretBox(
-        Uint8List.sublistView(encrypted, _ivLength, encrypted.length - _tagLength),
-        nonce: Uint8List.sublistView(encrypted, 0, _ivLength),
-        mac: Mac(Uint8List.sublistView(encrypted, encrypted.length - _tagLength)),
-      ),
-      secretKey: SecretKey(key),
-    );
-    return Uint8List.fromList(clear);
-  } catch (error) {
-    firstFailure = error;
-  }
-
-  // Legacy: [iv][tag][ciphertext] — try the wrapped-key splitter layout.
-  try {
-    final box = _splitEncrypted(encrypted);
-    final clear = await _aesGcm.decrypt(
-      SecretBox(box.$3, nonce: box.$1, mac: Mac(box.$2)),
-      secretKey: SecretKey(key),
-    );
-    return Uint8List.fromList(clear);
+    attempt(legacy: false);
+  } on FileSystemException {
+    rethrow;
   } catch (_) {
-    // Neither layout authenticated (bad key / corrupt file) — rethrow the
-    // first failure so the isolate reports a clean "Decryption failed".
-    throw firstFailure;
+    attempt(legacy: true);
   }
-}
-
-typedef _SplitEncrypted = (Uint8List, Uint8List, Uint8List);
-
-_SplitEncrypted _splitEncrypted(Uint8List data) {
-  if (data.length < _ivLength + _tagLength) {
-    throw const BackupDecodingException('The backup payload is truncated.');
-  }
-  return (
-    Uint8List.sublistView(data, 0, _ivLength),
-    Uint8List.sublistView(data, _ivLength, _ivLength + _tagLength),
-    Uint8List.sublistView(data, _ivLength + _tagLength),
-  );
 }
 
 const int _blockSize = 512;
 
-/// Minimal ustar reader mirroring the server packager: flat regular-file
-/// entries, name + optional prefix fields, two zero blocks at the end.
-/// Writes every `files/…` entry into [targetDir]/files and returns the parsed
-/// `manifest.json` object, or null when the archive has no manifest.
-Map<String, dynamic>? _extractTar(Uint8List tarGz, Directory targetDir) {
-  late final List<int> tarBytes;
-  try {
-    tarBytes = GZipCodec().decode(tarGz);
-  } catch (_) {
-    throw const BackupDecodingException('The backup archive is corrupted.');
-  }
-
+/// Streams the ustar archive to disk: every `files/…` entry lands in
+/// [targetDir]/files and the parsed `manifest.json` is returned (or null).
+Map<String, dynamic>? _extractTar(File tarGz, Directory targetDir) {
   final filesDir = Directory('${targetDir.path}/files');
   filesDir.createSync(recursive: true);
-  final tar = tarBytes is Uint8List ? tarBytes : Uint8List.fromList(tarBytes);
-  final byteData = ByteData.sublistView(tar);
+  final tar = _TarSink(filesDir);
+  final source = tarGz.openSync();
+  try {
+    final decoder = gzip.decoder.startChunkedConversion(tar);
+    while (true) {
+      final chunk = source.readSync(_chunkSize);
+      if (chunk.isEmpty) break;
+      decoder.add(chunk);
+    }
+    decoder.close();
+  } on BackupDecodingException {
+    rethrow;
+  } on FileSystemException {
+    throw const BackupDecodingException('Not enough space to open this backup.');
+  } catch (_) {
+    throw const BackupDecodingException('The backup archive is corrupted.');
+  } finally {
+    source.closeSync();
+    tar.close();
+  }
 
+  if (tar.extracted == 0 && tar.manifest == null) {
+    throw const BackupDecodingException('No documents were found in this backup.');
+  }
+  return tar.manifest;
+}
+
+/// Minimal ustar reader fed in arbitrary chunks: flat regular-file entries,
+/// name + optional prefix fields, a zero block at the end.
+class _TarSink extends ByteConversionSinkBase {
+  _TarSink(this.filesDir);
+
+  final Directory filesDir;
   Map<String, dynamic>? manifest;
-  var offset = 0;
-  var extractedCount = 0;
+  int extracted = 0;
 
-  while (offset + _blockSize <= tar.length) {
-    var allZero = true;
-    for (var i = 0; i < _blockSize; i++) {
-      if (tar[offset + i] != 0) {
-        allZero = false;
-        break;
+  final _header = Uint8List(_blockSize);
+  var _headerLength = 0;
+  var _remaining = 0;
+  var _padding = 0;
+  var _done = false;
+  RandomAccessFile? _file;
+  BytesBuilder? _manifestBytes;
+
+  @override
+  void add(List<int> chunk) {
+    var offset = 0;
+    while (offset < chunk.length && !_done) {
+      final available = chunk.length - offset;
+      if (_remaining > 0) {
+        final n = available < _remaining ? available : _remaining;
+        _file?.writeFromSync(chunk, offset, offset + n);
+        _manifestBytes?.add(chunk.sublist(offset, offset + n));
+        _remaining -= n;
+        offset += n;
+        if (_remaining == 0) _finishEntry();
+      } else if (_padding > 0) {
+        final n = available < _padding ? available : _padding;
+        _padding -= n;
+        offset += n;
+      } else {
+        final needed = _blockSize - _headerLength;
+        final n = available < needed ? available : needed;
+        _header.setRange(_headerLength, _headerLength + n, chunk, offset);
+        _headerLength += n;
+        offset += n;
+        if (_headerLength == _blockSize) _startEntry();
       }
     }
-    if (allZero) break;
+  }
 
-    final nameField = _tarString(tar, offset, 100);
-    final prefixField = _tarString(tar, offset + 345, 155);
-    final entryName = prefixField.isEmpty ? nameField : '$prefixField/$nameField';
-    final size = _tarOctal(byteData, offset + 124, 12);
+  void _startEntry() {
+    _headerLength = 0;
+    if (_header.every((byte) => byte == 0)) {
+      _done = true;
+      return;
+    }
+    final nameField = _tarString(_header, 0, 100);
+    final prefixField = _tarString(_header, 345, 155);
+    final name = prefixField.isEmpty ? nameField : '$prefixField/$nameField';
+    final size = _tarOctal(ByteData.sublistView(_header), 124, 12);
+    _remaining = size;
+    _padding = (_blockSize - size % _blockSize) % _blockSize;
 
-    offset += _blockSize;
-    if (offset + size > tar.length) break;
-    final content = Uint8List.sublistView(tar, offset, offset + size);
-    offset += ((size + _blockSize - 1) ~/ _blockSize) * _blockSize;
+    if (name == 'manifest.json') {
+      _manifestBytes = BytesBuilder();
+    } else if (name.startsWith('files/') && size > 0) {
+      // Entry names are sanitized server-side ([\w.-]); still guard against
+      // traversal before writing to disk.
+      final relative = name.substring('files/'.length).replaceAll('\\', '_').replaceAll('/', '_');
+      if (relative.isNotEmpty && !relative.contains('..')) {
+        _file = File('${filesDir.path}/$relative').openSync(mode: FileMode.write);
+      }
+    }
+    if (size == 0) _finishEntry();
+  }
 
-    if (entryName == 'manifest.json') {
+  void _finishEntry() {
+    if (_file != null) {
+      _file!.closeSync();
+      _file = null;
+      extracted++;
+    }
+    final bytes = _manifestBytes;
+    if (bytes != null) {
+      _manifestBytes = null;
       try {
-        final decoded = jsonDecode(utf8.decode(content));
+        final decoded = jsonDecode(utf8.decode(bytes.takeBytes()));
         if (decoded is Map<String, dynamic>) manifest = decoded;
       } catch (_) {
         throw const BackupDecodingException('The backup manifest is corrupted.');
       }
-      continue;
     }
-
-    if (!entryName.startsWith('files/') || content.isEmpty) continue;
-
-    // Entry names are sanitized server-side ([\w.-]); still guard against
-    // traversal before writing to disk.
-    final relativeName = entryName.substring('files/'.length).replaceAll('\\', '_');
-    if (relativeName.isEmpty || relativeName.contains('..')) continue;
-
-    final outFile = File('${filesDir.path}/$relativeName');
-    outFile.writeAsBytesSync(content, flush: true);
-    extractedCount++;
   }
 
-  if (extractedCount == 0 && manifest == null) {
-    throw const BackupDecodingException('No documents were found in this backup.');
+  @override
+  void close() {
+    _file?.closeSync();
+    _file = null;
   }
-  return manifest;
 }
 
 String _tarString(Uint8List tar, int offset, int length) {

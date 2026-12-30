@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:path/path.dart' as p;
@@ -464,21 +463,26 @@ class LocalLibrary {
     return path;
   }
 
-  /// Everything outside the trash, encrypted with [hexKek].
-  Future<Uint8List> exportBackup(String hexKek) async {
+  /// The whole library, trash included, encrypted with [hexKek] into [output].
+  ///
+  /// Trashed documents go under their own `trash` key, so servers and the
+  /// read-only backup browser don't show them as live documents.
+  Future<void> exportBackup(String hexKek, String output) async {
     await idle;
     final folders = {for (final f in await listFolders()) f.id: f};
     final tags = {for (final t in await listTags()) t.id: t};
-    final rows = await _db.query('documents', where: 'deleted_at IS NULL');
+    final rows = await _db.query('documents');
+    final byId = {for (final row in rows) row['id']! as String: row};
     final files = <String, String>{};
     final documents = <Map<String, dynamic>>[];
+    final trash = <Map<String, dynamic>>[];
     for (final document in await _toDocuments(rows)) {
-      final row = rows.firstWhere((r) => r['id'] == document.id);
+      final row = byId[document.id]!;
       final fileName = row['file_name']! as String;
       var safe = fileName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
       if (safe.length > 50) safe = safe.substring(safe.length - 50);
       files['files/${document.id}-${safe.replaceAll('..', '_')}'] = _fileFor(document.id).path;
-      documents.add({
+      (document.isDeleted ? trash : documents).add({
         'id': document.id,
         'name': document.name,
         'originalName': fileName,
@@ -486,19 +490,22 @@ class LocalLibrary {
         'originalSize': document.size,
         'originalSha256Hash': row['sha256'],
         'createdAt': document.createdAt,
+        'deletedAt': ?document.deletedAt,
         'content': document.content,
         'folderPath': _folderPath(document.folderId, folders),
         'tags': [for (final t in document.tags) t.toJson()],
       });
     }
-    return buildBackup(
+    await writeBackup(
       hexKek: hexKek,
+      output: output,
       files: files,
       manifest: {
         'schemaVersion': 1,
         'organizationId': 'local',
         'createdAt': _now(),
         'documents': documents,
+        'trash': trash,
         'folders': [for (final f in folders.values) _folderPath(f.id, folders)],
         'taggingRules': [
           for (final r in await listTaggingRules())
@@ -555,7 +562,11 @@ class LocalLibrary {
     for (final path in manifest['folders'] as List? ?? const []) {
       await _ensureFolderPath(List<String>.from(path as List));
     }
-    for (final raw in manifest['documents'] as List? ?? const []) {
+    final entries = [
+      ...manifest['documents'] as List? ?? const [],
+      ...manifest['trash'] as List? ?? const [],
+    ];
+    for (final raw in entries) {
       final entry = Map<String, dynamic>.from(raw as Map);
       final matches = files.where((f) => p.basename(f.path).startsWith('${entry['id']}-'));
       if (matches.isEmpty) {
@@ -564,8 +575,13 @@ class LocalLibrary {
       }
       final file = matches.first;
       final hash = await _hashOf(file);
+      // A live document is restored even if a copy sits in the trash; a
+      // trashed one is skipped if any copy exists.
+      final deletedAt = entry['deletedAt'] as String?;
       final duplicate = await _db.query('documents',
-          columns: ['id'], where: 'sha256 = ? AND deleted_at IS NULL', whereArgs: [hash]);
+          columns: ['id'],
+          where: deletedAt == null ? 'sha256 = ? AND deleted_at IS NULL' : 'sha256 = ?',
+          whereArgs: [hash]);
       if (duplicate.isNotEmpty) {
         skipped++;
         continue;
@@ -588,6 +604,7 @@ class LocalLibrary {
         'search_text': normalizeForSearch('$name\n$content'),
         'sha256': hash,
         'created_at': entry['createdAt'] as String? ?? _now(),
+        'deleted_at': deletedAt,
       });
       for (final t in entry['tags'] as List? ?? const []) {
         final tag = Map<String, dynamic>.from(t as Map);

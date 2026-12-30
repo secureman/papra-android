@@ -26,6 +26,10 @@ class LibraryBackupScreen extends ConsumerStatefulWidget {
 class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
   static const _storage = FlutterSecureStorage();
 
+  /// Implemented in MainActivity: copies a file to a location the user picks
+  /// without loading it into memory.
+  static const _files = MethodChannel('papra/files');
+
   final _importKey = TextEditingController();
   String? _backupKey;
   String? _status;
@@ -74,15 +78,19 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
   }
 
   Future<void> _export() => _guard(() async {
-        final bytes = await _client.withLibrary((l) => l.exportBackup(_backupKey!));
-        final date = DateTime.now().toIso8601String().substring(0, 10);
-        final saved = await FilePicker.saveFile(
-          dialogTitle: 'Save backup',
-          fileName: 'papra-$date.papra-backup',
-          bytes: bytes,
-          type: FileType.any,
-        );
-        return saved == null ? null : 'Backup saved. Keep the key somewhere safe too.';
+        final temp = await (await getTemporaryDirectory()).createTemp('backup');
+        try {
+          final date = DateTime.now().toIso8601String().substring(0, 10);
+          final path = '${temp.path}/papra-$date.papra-backup';
+          await _client.withLibrary((l) => l.exportBackup(_backupKey!, path));
+          final saved = await _files.invokeMethod<bool>(
+            'saveFile',
+            {'path': path, 'name': 'papra-$date.papra-backup'},
+          );
+          return saved == true ? 'Backup saved. Keep the key somewhere safe too.' : null;
+        } finally {
+          await temp.delete(recursive: true);
+        }
       });
 
   Future<void> _import() => _guard(() async {
