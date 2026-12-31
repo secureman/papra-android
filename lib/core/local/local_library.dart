@@ -467,7 +467,11 @@ class LocalLibrary {
   ///
   /// Trashed documents go under their own `trash` key, so servers and the
   /// read-only backup browser don't show them as live documents.
-  Future<void> exportBackup(String hexKek, String output) async {
+  Future<void> exportBackup(
+    String hexKek,
+    String output, {
+    void Function(double fraction)? onProgress,
+  }) async {
     await idle;
     final folders = {for (final f in await listFolders()) f.id: f};
     final tags = {for (final t in await listTags()) t.id: t};
@@ -499,6 +503,7 @@ class LocalLibrary {
     await writeBackup(
       hexKek: hexKek,
       output: output,
+      onProgress: onProgress,
       files: files,
       manifest: {
         'schemaVersion': 1,
@@ -552,8 +557,9 @@ class LocalLibrary {
   /// library. Documents whose exact content is already here are skipped.
   Future<({int imported, int skipped})> importExtractedBackup(
     Map<String, dynamic> manifest,
-    Directory extracted,
-  ) async {
+    Directory extracted, {
+    void Function(double fraction)? onProgress,
+  }) async {
     final filesDir = Directory(p.join(extracted.path, 'files'));
     final files = await filesDir.list().where((e) => e is File).cast<File>().toList();
     var imported = 0;
@@ -566,7 +572,9 @@ class LocalLibrary {
       ...manifest['documents'] as List? ?? const [],
       ...manifest['trash'] as List? ?? const [],
     ];
+    var seen = 0;
     for (final raw in entries) {
+      onProgress?.call(seen++ / entries.length);
       final entry = Map<String, dynamic>.from(raw as Map);
       final matches = files.where((f) => p.basename(f.path).startsWith('${entry['id']}-'));
       if (matches.isEmpty) {
@@ -592,13 +600,18 @@ class LocalLibrary {
       final id = _newId('doc');
       final folderId =
           await _ensureFolderPath(List<String>.from(entry['folderPath'] as List? ?? const []));
-      await file.copy(_fileFor(id).path);
+      // Moving avoids a second copy of a large library on disk.
+      try {
+        await file.rename(_fileFor(id).path);
+      } on FileSystemException {
+        await file.copy(_fileFor(id).path);
+      }
       await _db.insert('documents', {
         'id': id,
         'name': name,
         'file_name': fileName,
         'mime_type': entry['mimeType'] as String? ?? mimeTypeFor(fileName),
-        'size': await file.length(),
+        'size': await _fileFor(id).length(),
         'folder_id': folderId,
         'content': content,
         'search_text': normalizeForSearch('$name\n$content'),

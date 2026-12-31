@@ -1,15 +1,13 @@
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:path_provider/path_provider.dart';
 
+import '../../core/local/backup_job.dart';
 import '../../core/local/backup_writer.dart';
 import '../../core/local/local_api_client.dart';
 import '../auth/auth_controller.dart';
-import '../offline/backup_decoder.dart';
 
 const _keyName = 'local_backup_key';
 
@@ -25,19 +23,15 @@ class LibraryBackupScreen extends ConsumerStatefulWidget {
 class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
   static const _storage = FlutterSecureStorage();
 
-  /// Implemented in MainActivity: copies a file to a location the user picks
-  /// without loading it into memory.
-  static const _files = MethodChannel('papra/files');
-
   final _importKey = TextEditingController();
   String? _backupKey;
-  String? _status;
-  bool _busy = false;
 
   @override
   void initState() {
     super.initState();
     _loadKey();
+    // Asked here so the prompt doesn't collide with the file picker.
+    filesChannel.invokeMethod('jobPermission').catchError((Object _) => null);
   }
 
   @override
@@ -57,69 +51,21 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
 
   LocalApiClient get _client => ref.read(apiClientProvider)! as LocalApiClient;
 
-  Future<void> _guard(Future<String?> Function() action) async {
-    setState(() {
-      _busy = true;
-      _status = null;
-    });
-    String? status;
-    try {
-      status = await action();
-    } on PlatformException catch (e) {
-      status = e.message;
-    } catch (e) {
-      status = '$e';
-    }
-    if (mounted) {
-      setState(() {
-        _busy = false;
-        _status = status;
-      });
-    }
+  Future<void> _export() =>
+      ref.read(backupJobProvider.notifier).createBackup(_client, _backupKey!);
+
+  Future<void> _import() {
+    final typed = _importKey.text.trim();
+    return ref
+        .read(backupJobProvider.notifier)
+        .restore(_client, typed.isEmpty ? _backupKey! : typed);
   }
-
-  Future<void> _export() => _guard(() async {
-        final temp = await (await getTemporaryDirectory()).createTemp('backup');
-        try {
-          final date = DateTime.now().toIso8601String().substring(0, 10);
-          final path = '${temp.path}/papra-$date.papra-backup';
-          await _client.withLibrary((l) => l.exportBackup(_backupKey!, path));
-          final saved = await _files.invokeMethod<bool>(
-            'saveFile',
-            {'path': path, 'name': 'papra-$date.papra-backup'},
-          );
-          return saved == true ? 'Backup saved. Keep the key somewhere safe too.' : null;
-        } finally {
-          await temp.delete(recursive: true);
-        }
-      });
-
-  Future<void> _import() => _guard(() async {
-        final path = await _files.invokeMethod<String>('pickFile');
-        if (path == null) return null;
-        final typed = _importKey.text.trim();
-        final temp = await (await getTemporaryDirectory()).createTemp('restore');
-        try {
-          final target = Directory('${temp.path}/backup');
-          final manifest = await extractBackupToDirectory(
-            sourcePath: path,
-            hexKek: typed.isEmpty ? _backupKey! : typed,
-            targetDir: target.path,
-          );
-          final result =
-              await _client.withLibrary((l) => l.importExtractedBackup(manifest, target));
-          return 'Imported ${result.imported}, skipped ${result.skipped}. '
-              'Text recognition continues in the background.';
-        } finally {
-          await temp.delete(recursive: true);
-          await File(path).delete();
-        }
-      });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final key = _backupKey;
+    final job = ref.watch(backupJobProvider);
     return Scaffold(
       appBar: AppBar(title: const Text('Backup & restore')),
       body: ListView(
@@ -139,7 +85,7 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
             label: const Text('Copy key'),
           ),
           FilledButton(
-            onPressed: _busy || key == null ? null : _export,
+            onPressed: job.running || key == null ? null : _export,
             child: const Text('Create backup file'),
           ),
           const Divider(height: 32),
@@ -155,15 +101,24 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
           ),
           const SizedBox(height: 12),
           OutlinedButton(
-            onPressed: _busy || key == null ? null : _import,
+            onPressed: job.running || key == null ? null : _import,
             child: const Text('Choose .papra-backup'),
           ),
-          if (_busy) const Padding(
-            padding: EdgeInsets.only(top: 16),
-            child: LinearProgressIndicator(),
-          ),
-          if (_status != null)
-            Padding(padding: const EdgeInsets.only(top: 16), child: Text(_status!)),
+          if (job.running) ...[
+            const SizedBox(height: 16),
+            LinearProgressIndicator(value: job.fraction),
+            const SizedBox(height: 8),
+            Text('${job.label}'
+                '${job.fraction == null ? '' : ' ${(job.fraction! * 100).floor()}%'}'),
+            const Text('You can leave the app, but don\'t swipe it away.'),
+          ],
+          if (job.message != null)
+            Padding(padding: const EdgeInsets.only(top: 16), child: Text(job.message!)),
+          if (job.readyPath != null)
+            FilledButton(
+              onPressed: () => ref.read(backupJobProvider.notifier).saveReadyBackup(),
+              child: const Text('Save backup file'),
+            ),
         ],
       ),
     );

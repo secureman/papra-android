@@ -1,8 +1,10 @@
 package dev.secureman.papra
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -17,7 +19,10 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "papra/files")
             .setMethodCallHandler { call, result ->
-                if (call.method != "saveFile" && call.method != "pickFile") {
+                if (call.method.startsWith("job")) {
+                    handleJob(call.method, call.argument<String>("text") ?: "", call.argument<Int>("percent"))
+                    result.success(null)
+                } else if (call.method != "saveFile" && call.method != "pickFile") {
                     result.notImplemented()
                 } else if (pending != null) {
                     result.error("busy", "Another file dialog is already open.", null)
@@ -37,6 +42,29 @@ class MainActivity : FlutterActivity() {
                     startActivityForResult(intent, SAVE_REQUEST)
                 }
             }
+    }
+
+    override fun onDestroy() {
+        // The work runs in this activity's engine; don't leave a stale notification.
+        if (isFinishing) stopService(Intent(this, BackupService::class.java))
+        super.onDestroy()
+    }
+
+    private fun handleJob(method: String, text: String, percent: Int?) {
+        when (method) {
+            "jobPermission" -> {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4713)
+                }
+            }
+            "jobStart" -> {
+                startForegroundService(
+                    Intent(this, BackupService::class.java).putExtra("text", text)
+                )
+            }
+            "jobUpdate" -> BackupService.update(this, text, percent ?: -1)
+            "jobStop" -> BackupService.finish(this, text)
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -81,6 +109,8 @@ class MainActivity : FlutterActivity() {
         }
         thread {
             val copy = runCatching {
+                // Copies left by a killed restore can be hundreds of megabytes.
+                cacheDir.listFiles()?.filter { it.name.startsWith("picked") }?.forEach { it.delete() }
                 val target = File.createTempFile("picked", ".papra-backup", cacheDir)
                 try {
                     contentResolver.openInputStream(uri)!!.use { input ->

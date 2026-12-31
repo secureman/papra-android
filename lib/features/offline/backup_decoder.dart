@@ -40,6 +40,7 @@ Future<Map<String, dynamic>> extractBackupToDirectory({
   required String hexKek,
   required String targetDir,
   ImportProgress? onStage,
+  void Function(double fraction)? onProgress,
 }) async {
   final port = ReceivePort();
   final result = Completer<Map<String, dynamic>>();
@@ -71,6 +72,8 @@ Future<Map<String, dynamic>> extractBackupToDirectory({
         switch (message[0]) {
           case 'stage':
             onStage?.call(message[1] as String);
+          case 'progress':
+            onProgress?.call(message[1] as double);
           case 'error':
             subscription.cancel();
             fail(message[1] as String);
@@ -141,7 +144,7 @@ Future<void> _importIsolateEntry(_ImportArgs args) async {
       compressed = File('${targetDir.path}/payload.tmp');
       try {
         final dek = await _unwrapDek(wrappedKey: wrappedKey, hexKek: args.hexKek);
-        _decryptPayload(source, payloadStart, length, dek, compressed);
+        _decryptPayload(source, payloadStart, length, dek, compressed, _reporter(args.port));
       } on FileSystemException {
         throw const BackupDecodingException('Not enough space to open this backup.');
       } catch (_) {
@@ -155,7 +158,7 @@ Future<void> _importIsolateEntry(_ImportArgs args) async {
     }
 
     args.port.send(const ['stage', 'Extracting files…']);
-    final manifest = _extractTar(compressed, Directory(args.targetDir));
+    final manifest = _extractTar(compressed, Directory(args.targetDir), _reporter(args.port));
     if (manifest == null) {
       throw const BackupDecodingException('This archive is missing its manifest and cannot be opened.');
     }
@@ -171,6 +174,17 @@ Future<void> _importIsolateEntry(_ImportArgs args) async {
   } finally {
     if (compressed != null && compressed.existsSync()) compressed.deleteSync();
   }
+}
+
+/// Sends progress to the caller, at most once per percent.
+void Function(double) _reporter(SendPort port) {
+  var last = -1;
+  return (fraction) {
+    final percent = (fraction * 100).floor();
+    if (percent == last) return;
+    last = percent;
+    port.send(['progress', fraction]);
+  };
 }
 
 /// Reads `[4-byte length][wrappedKey]`, leaving [source] at the payload.
@@ -230,6 +244,7 @@ void _decryptPayload(
   int end,
   Uint8List key,
   File output,
+  void Function(double) report,
 ) {
   source.setPositionSync(start);
   final iv = source.readSync(_ivLength);
@@ -246,6 +261,7 @@ void _decryptPayload(
         if (chunk.isEmpty) break;
         sink.add(chunk);
         left -= chunk.length;
+        report(1 - left / (end - start));
       }
       if (tag != null) sink.add(tag);
       sink.close();
@@ -267,7 +283,8 @@ const int _blockSize = 512;
 
 /// Streams the ustar archive to disk: every `files/…` entry lands in
 /// [targetDir]/files and the parsed `manifest.json` is returned (or null).
-Map<String, dynamic>? _extractTar(File tarGz, Directory targetDir) {
+Map<String, dynamic>? _extractTar(
+    File tarGz, Directory targetDir, void Function(double) report) {
   final filesDir = Directory('${targetDir.path}/files');
   filesDir.createSync(recursive: true);
   final tar = _TarSink(filesDir);
@@ -278,6 +295,7 @@ Map<String, dynamic>? _extractTar(File tarGz, Directory targetDir) {
       final chunk = source.readSync(_chunkSize);
       if (chunk.isEmpty) break;
       decoder.add(chunk);
+      report(source.positionSync() / source.lengthSync());
     }
     decoder.close();
   } on BackupDecodingException {

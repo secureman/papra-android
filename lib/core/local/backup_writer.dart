@@ -15,6 +15,7 @@ Future<void> writeBackup({
   required Map<String, String> files,
   required String hexKek,
   required String output,
+  void Function(double fraction)? onProgress,
 }) async {
   final aes = AesGcm.with256bits();
   final dek = await (await aes.newSecretKey()).extractBytes();
@@ -27,23 +28,34 @@ Future<void> writeBackup({
   );
   final random = Random.secure();
   final iv = Uint8List.fromList(List.generate(12, (_) => random.nextInt(256)));
-  await _inIsolate(output, wrappedKey, Uint8List.fromList(dek), iv, jsonEncode(manifest), files);
+  final port = ReceivePort();
+  final subscription = port.listen((message) => onProgress?.call(message as double));
+  try {
+    await _inIsolate(output, wrappedKey, Uint8List.fromList(dek), iv, jsonEncode(manifest), files,
+        port.sendPort);
+  } finally {
+    await subscription.cancel();
+    port.close();
+  }
 }
 
 /// Top-level so the isolate closure captures nothing but these values.
 Future<void> _inIsolate(String output, Uint8List wrappedKey, Uint8List dek, Uint8List iv,
-        String manifest, Map<String, String> files) =>
-    Isolate.run(() => _write(output, wrappedKey, dek, iv, manifest, files));
+        String manifest, Map<String, String> files, SendPort progress) =>
+    Isolate.run(() => _write(output, wrappedKey, dek, iv, manifest, files, progress));
 
 void _write(String output, Uint8List wrappedKey, Uint8List dek, Uint8List iv, String manifest,
-    Map<String, String> files) {
+    Map<String, String> files, SendPort progress) {
+  final total = files.values.fold<int>(0, (sum, path) => sum + File(path).lengthSync());
+  var done = 0;
+  var lastPercent = -1;
   final out = File(output).openSync(mode: FileMode.write);
   try {
     out.writeFromSync((ByteData(4)..setUint32(0, wrappedKey.length)).buffer.asUint8List());
     out.writeFromSync(wrappedKey);
     out.writeFromSync(iv);
     final encrypted = GcmSink(out, key: dek, iv: iv, encrypt: true);
-    final tar = gzip.encoder.startChunkedConversion(encrypted);
+    final tar = GZipCodec(level: 1).encoder.startChunkedConversion(encrypted);
 
     void pad(int size) => tar.add(Uint8List((512 - size % 512) % 512));
 
@@ -63,6 +75,12 @@ void _write(String output, Uint8List wrappedKey, Uint8List dek, Uint8List iv, St
           if (chunk.isEmpty) throw const FileSystemException('A file changed during backup.');
           tar.add(chunk);
           left -= chunk.length;
+          done += chunk.length;
+          final percent = total == 0 ? 100 : done * 100 ~/ total;
+          if (percent != lastPercent) {
+            lastPercent = percent;
+            progress.send(percent / 100);
+          }
         }
         pad(size);
       } finally {
