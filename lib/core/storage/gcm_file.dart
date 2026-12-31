@@ -11,24 +11,39 @@ import 'package:pointycastle/export.dart';
 /// the tag as the last 16 bytes fed in, and [close] throws if it doesn't match.
 class GcmSink extends ByteConversionSinkBase {
   GcmSink(this._out, {required Uint8List key, required Uint8List iv, required bool encrypt})
-      : _cipher = GCMBlockCipher(AESEngine())
+      : _encrypt = encrypt,
+        _cipher = GCMBlockCipher(AESEngine())
           ..init(encrypt, AEADParameters(KeyParameter(key), 128, iv, Uint8List(0)));
 
   final RandomAccessFile _out;
   final GCMBlockCipher _cipher;
+  final bool _encrypt;
 
+  /// Input not yet processed: a partial block, plus the tag when decrypting.
+  var _pending = Uint8List(0);
+
+  // Only whole blocks go through processBlock. pointycastle 4.0.0's
+  // processBytes corrupts data when a call starts with a partly filled block.
   @override
   void add(List<int> chunk) {
-    final input = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-    final output = Uint8List(input.length + 64);
-    final length = _cipher.processBytes(input, 0, input.length, output, 0);
-    _out.writeFromSync(output, 0, length);
+    final input = Uint8List(_pending.length + chunk.length)
+      ..setAll(0, _pending)
+      ..setAll(_pending.length, chunk);
+    final held = _encrypt ? 0 : 16;
+    final whole = input.length <= held ? 0 : (input.length - held) ~/ 16 * 16;
+    final output = Uint8List(whole);
+    for (var offset = 0; offset < whole; offset += 16) {
+      _cipher.processBlock(input, offset, output, offset);
+    }
+    _out.writeFromSync(output);
+    _pending = input.sublist(whole);
   }
 
   @override
   void close() {
     final output = Uint8List(64);
-    final length = _cipher.doFinal(output, 0);
+    var length = _cipher.processBytes(_pending, 0, _pending.length, output, 0);
+    length += _cipher.doFinal(output, length);
     _out.writeFromSync(output, 0, length);
   }
 }
