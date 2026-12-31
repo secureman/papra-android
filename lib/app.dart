@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'core/local/auto_backup.dart';
 import 'core/storage/settings_store.dart';
 import 'core/theme/app_theme.dart';
 import 'core/theme/theme_controller.dart';
@@ -23,6 +24,7 @@ class PapraApp extends ConsumerWidget {
         AppThemeMode.dark => ThemeMode.dark,
       },
       routerConfig: ref.watch(routerProvider),
+      builder: (context, child) => AutoBackup(child: child!),
     );
   }
 }

@@ -1,10 +1,12 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../features/offline/backup_decoder.dart';
+import 'backup_settings.dart';
 import 'local_api_client.dart';
 
 /// Implemented natively: streaming file pick/save and the foreground service.
@@ -91,6 +93,53 @@ class BackupJobController extends Notifier<BackupJob> {
         // Android won't open the save dialog from the background.
         return BackupJob(readyPath: path, message: 'Backup ready. Open Papra to save it.');
       });
+
+  /// Backs up over the chosen destination (a Drive or phone file).
+  Future<void> backupToDestination(LocalApiClient client) =>
+      _run('Creating backup…', (temp) async {
+        const settings = BackupSettings.instance;
+        final destination = await settings.destination();
+        if (destination == null) return const BackupJob(message: 'Choose a destination first.');
+        // Changes made while this runs belong to the next backup.
+        final started = DateTime.now();
+        await settings.setLastAttempt(started);
+        try {
+          final path = '${temp.path}/auto.papra-backup';
+          final key = await settings.key();
+          await client.withLibrary((l) => l.exportBackup(
+                key,
+                path,
+                onProgress: (f) => _progress('Creating backup…', f),
+              ));
+          _progress('Copying to ${destination.name}…', null);
+          await filesChannel.invokeMethod('writeTo', {'path': path, 'uri': destination.uri});
+          await settings.setLastSuccess(started);
+          return BackupJob(message: 'Backed up to ${destination.name}.');
+        } finally {
+          if (await temp.exists()) await temp.delete(recursive: true);
+        }
+      });
+
+  /// The automatic backup, if it is switched on and due.
+  Future<void> backupIfDue(LocalApiClient client) async {
+    // A finished manual backup waiting to be saved must not be cleared.
+    if (state.running || state.readyPath != null) return;
+    try {
+      const settings = BackupSettings.instance;
+      final interval = await settings.interval();
+      if (interval == BackupInterval.off || await settings.destination() == null) return;
+      final due = backupDue(
+        interval: interval,
+        now: DateTime.now(),
+        lastSuccess: await settings.lastSuccess(),
+        lastAttempt: await settings.lastAttempt(),
+        libraryChanged: await client.withLibrary((l) => l.lastChanged()),
+      );
+      if (due) await backupToDestination(client);
+    } catch (e) {
+      debugPrint('Automatic backup check failed: $e');
+    }
+  }
 
   Future<void> saveReadyBackup() async {
     final path = state.readyPath;

@@ -93,6 +93,20 @@ class LocalLibrary {
     return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 
+  /// When the library last changed, or null if it has no documents.
+  Future<DateTime?> lastChanged() async {
+    final rows = await _db.query('documents', columns: ['id'], limit: 1);
+    if (rows.isEmpty) return null;
+    DateTime? latest;
+    for (final path in [_db.path, '${_db.path}-wal']) {
+      final file = File(path);
+      if (!await file.exists()) continue;
+      final modified = await file.lastModified();
+      if (latest == null || modified.isAfter(latest)) latest = modified;
+    }
+    return latest;
+  }
+
   File _fileFor(String id) => File(p.join(_filesDir.path, id));
 
   static final _random = Random.secure();
