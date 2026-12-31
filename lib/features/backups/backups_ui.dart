@@ -31,9 +31,9 @@ String backupStatusLabel(String status) => switch (status) {
       'pending' => 'Pending',
       'packaging' => 'Packaging',
       'uploading' => 'Uploading',
-      // Local-folder destinations only: the envelope is built on the server
-      // and waits to be claimed by this device.
-      'ready_for_download' => 'Saving to your device…',
+      // Legacy local-folder destinations only: the envelope is built on the
+      // server and waits for a manual "Save to device" from the run list.
+      'ready_for_download' => 'Ready to save',
       'succeeded' => 'Succeeded',
       'failed' => 'Failed',
       _ => status,

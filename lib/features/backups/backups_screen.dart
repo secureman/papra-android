@@ -1,16 +1,17 @@
-import 'dart:io';
-
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/network/api_exception.dart';
 import '../../core/network/models.dart';
+import '../../core/platform/system_downloader.dart';
 import '../../shared/utils/format.dart';
 import '../../shared/widgets/async_states.dart';
 import '../auth/auth_controller.dart';
-import '../documents/open_document.dart' show deleteFileIfExists, safeFileName;
+import '../documents/open_document.dart' show safeFileName;
+import 'backup_copy_controller.dart';
 import 'backups_ui.dart';
 
 /// Backups hub: destinations list (schedule + next run), add destination,
@@ -80,36 +81,60 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
-  /// One-off manual export of the whole organization straight to the device —
-  /// no destination, nothing persisted, not tracked in run history.
+  /// Manual whole-organization export. Primary path: hand the URL to the
+  /// system DownloadManager — the download then runs in the OS background
+  /// (it survives tab changes, backgrounding and even closing the app),
+  /// shows a system progress notification and lands the file in the device's
+  /// Downloads folder. If the native path is unavailable, fall back to the
+  /// in-app prepare → save flow (app-scope state, so it survives tab changes).
   Future<void> _downloadBackupCopy() async {
     final client = ref.read(apiClientProvider);
     if (client == null || _exporting) return;
+    final preparation = ref.read(backupCopyPreparationProvider);
     setState(() => _exporting = true);
     try {
-      final dir = await FilePicker.getDirectoryPath(
-        dialogTitle: 'Choose where to save the backup',
-      );
-      if (dir == null || dir.isEmpty) return;
-
       final fileName = safeFileName(
         'papra-backup-${DateTime.now().toIso8601String().replaceAll(':', '-')}.papra-backup',
       );
-      final target = '$dir/$fileName';
-      final partPath = '$target.part';
       try {
-        await client.downloadBackupCopy(savePath: partPath);
-        await File(partPath).rename(target);
-        _showSnack('Backup downloaded.');
-      } on PapraApiException catch (e) {
-        await deleteFileIfExists(partPath);
-        _showSnack(e.message);
-      } on FileSystemException {
-        await deleteFileIfExists(partPath);
-        _showSnack('Could not write to the selected folder.');
+        await SystemDownloader.enqueueDownload(
+          url: client.backupCopyUrl(),
+          fileName: fileName,
+          title: 'Papra backup copy',
+          description: 'Whole-organization .papra-backup archive',
+          headers: client.downloadHeaders(),
+        );
+        _showSnack('Download started — it runs in the background and will '
+            'appear in your Downloads folder.');
+        return;
+      } on MissingPluginException {
+        // Platform channel not available — use the in-app flow below.
+      } on PlatformException catch (e) {
+        _showSnack(e.message ?? 'System download unavailable — using the in-app flow.');
+      }
+
+      final error = await preparation.prepare(client);
+      if (!mounted) return;
+      if (error != null) {
+        _showSnack(error);
+      } else {
+        _showSnack('Backup copy ready — tap “Save to device” to store it.');
       }
     } finally {
       if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Future<void> _savePreparedCopy() async {
+    final outcome = await ref.read(backupCopyPreparationProvider).savePrepared();
+    if (!mounted) return;
+    switch (outcome) {
+      case BackupCopySaveOutcome.saved:
+        _showSnack('Backup saved to your device.');
+      case BackupCopySaveOutcome.cancelled:
+        break;
+      case BackupCopySaveOutcome.failed:
+        _showSnack('Could not save the backup file.');
     }
   }
 
@@ -167,6 +192,10 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
     final client = ref.read(apiClientProvider);
     if (client == null) return;
     final drivers = _status?.drivers ?? const <PapraBackupDriver>[];
+    // The local-folder driver is intentionally not offered: "Prepare a copy"
+    // already delivers a local file, and the one-shot envelope claim it relied
+    // on is unreliable under Android scoped storage.
+    final addableDrivers = drivers.where((d) => d.name != 'local').toList();
 
     final driver = await showModalBottomSheet<String>(
       context: context,
@@ -180,7 +209,7 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
               child: Text('Add backup destination',
                   style: Theme.of(context).textTheme.titleMedium),
             ),
-            for (final d in drivers)
+            for (final d in addableDrivers)
               ListTile(
                 enabled: d.isConfigured,
                 leading: Icon(driverInfo(d.name).icon),
@@ -210,7 +239,6 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
     final displayNameController = TextEditingController();
     final usernameController = TextEditingController();
     final passwordController = TextEditingController();
-    final pathController = TextEditingController();
     final baseUrlController = TextEditingController();
     final hostController = TextEditingController();
     final remotePathController = TextEditingController();
@@ -222,7 +250,6 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) {
           final isGoogleDrive = driver == 'google_drive';
-          final isLocal = driver == 'local';
           final isFtp = driver == 'ftp';
           final isWebdav = driver == 'webdav';
 
@@ -273,15 +300,9 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
                         onChanged: (v) => setDialogState(() => secure = v),
                       ),
                     ],
-                    if (isLocal) ...[
-                      textField(pathController, 'Folder path on the server'),
-                      const SizedBox(height: 12),
-                    ],
-                    if (!isLocal) ...[
-                      textField(usernameController, 'Username'),
-                      const SizedBox(height: 12),
-                      textField(passwordController, 'Password', obscure: true),
-                    ],
+                    textField(usernameController, 'Username'),
+                    const SizedBox(height: 12),
+                    textField(passwordController, 'Password', obscure: true),
                   ],
                 ],
               ),
@@ -304,7 +325,6 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
                               driver: driver,
                               username: usernameController.text.trim(),
                               password: passwordController.text,
-                              path: pathController.text.trim(),
                               baseUrl: baseUrlController.text.trim(),
                               host: hostController.text.trim(),
                               remotePath: remotePathController.text.trim(),
@@ -369,7 +389,6 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
       driver: driver,
       username: usernameController.text.trim(),
       password: passwordController.text,
-      path: pathController.text.trim(),
       baseUrl: baseUrlController.text.trim(),
       host: hostController.text.trim(),
       remotePath: remotePathController.text.trim(),
@@ -397,7 +416,6 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
     required String driver,
     required String username,
     required String password,
-    required String path,
     required String baseUrl,
     required String host,
     required String remotePath,
@@ -417,8 +435,6 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
         settings['secure'] = secure;
         credentials['username'] = username;
         credentials['password'] = password;
-      case 'local':
-        settings['path'] = path;
     }
     return (credentials, settings);
   }
@@ -426,6 +442,7 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final preparation = ref.watch(backupCopyPreparationProvider);
 
     return Scaffold(
       appBar: AppBar(title: const Text('Backups')),
@@ -449,8 +466,10 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
                           children: [
                             Expanded(
                               child: OutlinedButton.icon(
-                                onPressed: _exporting ? null : _downloadBackupCopy,
-                                icon: _exporting
+                                onPressed: (_exporting || preparation.preparing)
+                                    ? null
+                                    : _downloadBackupCopy,
+                                icon: (_exporting || preparation.preparing)
                                     ? const SizedBox(
                                         width: 16,
                                         height: 16,
@@ -476,6 +495,68 @@ class _BackupsScreenState extends ConsumerState<BackupsScreen> {
                             ),
                           ],
                         ),
+                        if (preparation.hasPreparedCopy) ...[
+                          const SizedBox(height: 8),
+                          Card(
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      const Icon(Icons.task_alt, color: Colors.green, size: 20),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text('Backup copy ready',
+                                            style: Theme.of(context).textTheme.titleSmall),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    [
+                                      preparation.preparedName ?? '',
+                                      if (preparation.preparedSizeBytes != null)
+                                        formatBytes(preparation.preparedSizeBytes!),
+                                    ].join(' · '),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context).textTheme.bodySmall,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: FilledButton.icon(
+                                          onPressed: preparation.saving
+                                              ? null
+                                              : _savePreparedCopy,
+                                          icon: preparation.saving
+                                              ? const SizedBox(
+                                                  width: 16,
+                                                  height: 16,
+                                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                                )
+                                              : const Icon(Icons.save_alt),
+                                          label: const Text('Save to device'),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      TextButton(
+                                        onPressed: preparation.saving
+                                            ? null
+                                            : () =>
+                                                ref.read(backupCopyPreparationProvider).discard(),
+                                        child: const Text('Discard'),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 16),
                       ],
                       if (_status?.isConfigured == false) ...[

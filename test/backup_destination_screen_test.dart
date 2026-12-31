@@ -348,9 +348,10 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      // The automatic claim attempt fails silently in the test environment
-      // (no folder picker) and backs off — the manual action remains.
-      expect(find.textContaining('Saving to your device'), findsOneWidget);
+      // Saving is manual now — no automatic claim fires on load, the run just
+      // reports itself as ready.
+      expect(find.text('Ready to save'), findsOneWidget);
+      expect(client.claimCalls, 0);
 
       await tester.tap(find.byType(PopupMenuButton<String>).last);
       await tester.pump();

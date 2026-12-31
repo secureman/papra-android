@@ -25,7 +25,11 @@ class _FakeApiClient extends ApiClient {
   final requestedFolderIds = <String?>[];
 
   @override
-  Future<FolderContentsResponse> getFolderContents({String? folderId}) async {
+  Future<FolderContentsResponse> getFolderContents({
+    String? folderId,
+    String sortField = 'createdAt',
+    String sortOrder = 'desc',
+  }) async {
     requestedFolderIds.add(folderId);
     return folderContents;
   }

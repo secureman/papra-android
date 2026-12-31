@@ -44,7 +44,7 @@ class _FolderCrumb {
   final String name;
 }
 
-enum _SortOption { newest, oldest, nameAsc, nameDesc }
+enum _SortOption { newest, oldest, nameAsc, nameDesc, updatedDesc, documentDateDesc }
 
 Color _hexTagColor(String hex) {
   final value = hex.replaceFirst('#', '');
@@ -119,7 +119,7 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
     if (_isSearching) {
       return 'docs/search/$org/${_searchQuery.trim()}/$_sortField/$_sortOrder';
     }
-    return 'docs/browse/$org/${_currentFolderId ?? 'root'}';
+    return 'docs/browse/$org/${_currentFolderId ?? 'root'}/$_sortField/$_sortOrder';
   }
 
   /// [showLoader] hides the current list while reloading; pull-to-refresh
@@ -166,7 +166,11 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
           'documentsCount': resp.documentsCount,
         };
       } else {
-        final contents = await client.getFolderContents(folderId: _currentFolderId);
+        final contents = await client.getFolderContents(
+          folderId: _currentFolderId,
+          sortField: _sortField,
+          sortOrder: _sortOrder,
+        );
         data = {
           'folders': contents.folders.map((f) => f.toJson()).toList(),
           'documents': contents.documents.map((d) => d.toJson()).toList(),
@@ -306,6 +310,8 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
       _SortOption.oldest => ('createdAt', 'asc'),
       _SortOption.nameAsc => ('name', 'asc'),
       _SortOption.nameDesc => ('name', 'desc'),
+      _SortOption.updatedDesc => ('updatedAt', 'desc'),
+      _SortOption.documentDateDesc => ('documentDate', 'desc'),
     };
     if (field == _sortField && order == _sortOrder) return;
     setState(() {
@@ -776,20 +782,20 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
                     ),
                   ),
                 ),
-                if (_isSearching) ...[
-                  const SizedBox(width: 8),
-                  PopupMenuButton<_SortOption>(
-                    icon: const Icon(Icons.sort),
-                    tooltip: 'Sort results',
-                    onSelected: _applySort,
-                    itemBuilder: (context) => [
-                      const PopupMenuItem(value: _SortOption.newest, child: Text('Newest first')),
-                      const PopupMenuItem(value: _SortOption.oldest, child: Text('Oldest first')),
-                      const PopupMenuItem(value: _SortOption.nameAsc, child: Text('Name (A–Z)')),
-                      const PopupMenuItem(value: _SortOption.nameDesc, child: Text('Name (Z–A)')),
-                    ],
-                  ),
-                ],
+                const SizedBox(width: 8),
+                PopupMenuButton<_SortOption>(
+                  icon: const Icon(Icons.sort),
+                  tooltip: 'Sort documents',
+                  onSelected: _applySort,
+                  itemBuilder: (context) => [
+                    const PopupMenuItem(value: _SortOption.newest, child: Text('Newest first')),
+                    const PopupMenuItem(value: _SortOption.oldest, child: Text('Oldest first')),
+                    const PopupMenuItem(value: _SortOption.updatedDesc, child: Text('Recently updated')),
+                    const PopupMenuItem(value: _SortOption.documentDateDesc, child: Text('Document date')),
+                    const PopupMenuItem(value: _SortOption.nameAsc, child: Text('Name (A–Z)')),
+                    const PopupMenuItem(value: _SortOption.nameDesc, child: Text('Name (Z–A)')),
+                  ],
+                ),
               ],
             ),
           ),

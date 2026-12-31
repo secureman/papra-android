@@ -23,7 +23,7 @@ class ApiClient {
     required this.apiKey,
     required this.cookieStore,
     required this.onAuthFailure,
-    Map<String, String> customHeaders = const {},
+    this.customHeaders = const {},
   }) {
     dio = _buildKeyDio(customHeaders);
     sessionDio = _buildSessionDio(customHeaders);
@@ -33,6 +33,11 @@ class ApiClient {
   final String organizationId;
   final String apiKey;
   final SessionCookieStore cookieStore;
+
+  /// Static headers (Origin/Referer) configured at sign-in for servers with
+  /// strict CORS checks; replayed verbatim on every request, including the
+  /// native system-download path (see [downloadHeaders]).
+  final Map<String, String> customHeaders;
 
   /// Called when auth is definitively invalid (expired session or dead key),
   /// so the auth controller can sign the user out.
@@ -294,13 +299,21 @@ class ApiClient {
   }
 
   /// Google-Drive-style browse: direct subfolders + direct documents. Omit
-  /// [folderId] to browse the organization root.
-  Future<FolderContentsResponse> getFolderContents({String? folderId}) {
+  /// [folderId] to browse the organization root. [sortField]/[sortOrder]
+  /// order the documents (subfolders stay name-ordered); the fork's folder
+  /// endpoint accepts name/documentDate/createdAt/updatedAt × asc/desc.
+  Future<FolderContentsResponse> getFolderContents({
+    String? folderId,
+    String sortField = 'createdAt',
+    String sortOrder = 'desc',
+  }) {
     return _run(() async {
       final resp = await dio.get(
         _orgPath('/folders/contents'),
         queryParameters: {
           if (folderId != null && folderId.isNotEmpty) 'folderId': folderId,
+          'sortField': sortField,
+          'sortOrder': sortOrder,
         },
       );
       return FolderContentsResponse.fromJson(asMap(resp.data));
@@ -807,6 +820,12 @@ class ApiClient {
 
   /// One-off manual export of the whole organization to a `.papra-backup`
   /// file (not tracked in run history, no destination needed).
+  ///
+  /// The route packages the envelope server-side before responding, which can
+  /// easily exceed the 120s receiveTimeout on large organizations — prefer
+  /// handing [backupCopyUrl] to the system DownloadManager
+  /// ([SystemDownloader.enqueueDownload]), which has no such timeout and runs
+  /// in the OS background. This in-process download remains as a fallback.
   Future<void> downloadBackupCopy({
     required String savePath,
     void Function(int received, int total)? onReceiveProgress,
@@ -816,10 +835,27 @@ class ApiClient {
         _orgPath('/backups/download-copy'),
         savePath,
         onReceiveProgress: onReceiveProgress,
+        // A big org backup can take minutes to package+stream; a zero
+        // receiveTimeout disables dio's per-request receive timeout.
+        options: Options(receiveTimeout: Duration.zero),
       ),
       notifyAuthFailure: false,
     );
   }
+
+  /// Absolute URL of the one-off whole-organization backup export. Consumed
+  /// by the system DownloadManager, which bypasses dio entirely.
+  String backupCopyUrl() => '$baseUrl${_orgPath('/backups/download-copy')}';
+
+  /// Headers the system DownloadManager must replay for the backup export —
+  /// the session cookie (the route uses bare `requireAuthentication()`, which
+  /// rejects API keys) plus any custom Origin/Referer headers. Returns an
+  /// empty-cookie map when signed out; callers surface the failure instead.
+  Map<String, String> downloadHeaders() => {
+        ...customHeaders,
+        if (cookieStore.cookie != null && cookieStore.cookie!.isNotEmpty)
+          'Cookie': cookieStore.cookie!,
+      };
 
   /// Verifies a backup run's integrity by checking document hashes.
   Future<PapraBackupVerifyResult> verifyBackupRun(String destinationId, String runId) {

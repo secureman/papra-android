@@ -1,8 +1,5 @@
 import 'dart:async';
-import 'dart:io';
 
-import 'package:dio/dio.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -13,7 +10,8 @@ import '../../core/network/models.dart';
 import '../../shared/utils/format.dart';
 import '../../shared/widgets/async_states.dart';
 import '../auth/auth_controller.dart';
-import '../documents/open_document.dart' show deleteFileIfExists, safeFileName;
+import '../documents/open_document.dart' show safeFileName;
+import 'backup_save.dart';
 import 'backups_ui.dart';
 
 /// Backup destination detail: info + schedule, run now, run history (with
@@ -36,19 +34,9 @@ class _BackupDestinationScreenState extends ConsumerState<BackupDestinationScree
   bool _reconnecting = false;
   Timer? _pollTimer;
 
-  /// Runs whose envelope claim (local delivery) is currently in flight, so a
-  /// re-poll doesn't fire a second one-shot download for the same run.
-  final Set<String> _claimingRuns = {};
-
-  /// Last claim attempt per run — a failed attempt backs off before the next
-  /// poll retries (the poll can race the server registering the envelope).
-  final Map<String, DateTime> _lastClaimAttemptAt = {};
-
-  /// Ready runs whose folder picker the user dismissed — never re-prompt on
-  /// every poll; they can still save manually from the run list.
-  final Set<String> _dismissedRuns = {};
-
-  static const _claimRetryDelay = Duration(seconds: 5);
+  /// Runs whose "Save to device" download is currently in flight, so the
+  /// menu entry shows progress and can't be double-fired.
+  final Set<String> _savingRuns = {};
 
   @override
   void initState() {
@@ -81,7 +69,6 @@ class _BackupDestinationScreenState extends ConsumerState<BackupDestinationScree
         _error = null;
       });
       _scheduleNextPoll();
-      await _maybeClaimLocalRuns();
     } on PapraApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -97,13 +84,11 @@ class _BackupDestinationScreenState extends ConsumerState<BackupDestinationScree
     }
   }
 
-  /// While a run is still in flight (or a local envelope waits to be claimed),
-  /// keep refreshing so the progress bars move and the claim happens promptly.
+  /// While a run is still in flight, keep refreshing so the progress bars
+  /// move. Ready runs don't poll: saving is a manual "Save to device" action.
   void _scheduleNextPoll() {
     _pollTimer?.cancel();
-    final hasPendingWork = _runs.any(
-      (run) => run.isInProgress || run.status == 'ready_for_download',
-    );
+    final hasPendingWork = _runs.any((run) => run.isInProgress);
     if (!hasPendingWork) return;
     _pollTimer = Timer(const Duration(seconds: 2), () {
       if (mounted) _load(silent: true);
@@ -338,106 +323,34 @@ class _BackupDestinationScreenState extends ConsumerState<BackupDestinationScree
 
   // ── Runs ──────────────────────────────────────────────────────────────────
 
-  /// Local-folder destinations hold the finished envelope in memory for ~10
-  /// minutes with a one-shot download endpoint (see the server's
-  /// backups.local-delivery.service). As soon as a run reaches
-  /// `ready_for_download`, open the folder picker and stream it to the device.
-  Future<void> _maybeClaimLocalRuns() async {
-    if (_destination.driver != 'local') return;
-    for (final run in _runs) {
-      if (run.status != 'ready_for_download') continue;
-      if (_claimingRuns.contains(run.id) || _dismissedRuns.contains(run.id)) continue;
-      final lastAttempt = _lastClaimAttemptAt[run.id];
-      if (lastAttempt != null && DateTime.now().difference(lastAttempt) < _claimRetryDelay) {
-        continue;
-      }
-      _lastClaimAttemptAt[run.id] = DateTime.now();
-      _claimingRuns.add(run.id);
-      try {
-        await _claimLocalRun(run);
-      } finally {
-        _claimingRuns.remove(run.id);
-      }
-    }
-  }
-
-  Future<void> _claimLocalRun(PapraBackupRun run) async {
+  /// Manual "Save to device" for a ready run (legacy local destinations):
+  /// downloads the envelope to a temp file, then hands it to the native save
+  /// dialog — the same scoped-storage-safe path as "Prepare a copy".
+  Future<void> _saveReadyRun(PapraBackupRun run) async {
+    if (_savingRuns.contains(run.id)) return;
     final client = ref.read(apiClientProvider);
-    if (client == null || !mounted) return;
-
-    final fileName =
-        safeFileName(run.remoteFileName ?? 'papra-backup-${DateTime.now().toIso8601String()}.papra-backup');
-
-    final String? dir;
-    try {
-      dir = await FilePicker.getDirectoryPath(
-        dialogTitle: 'Backup ready — choose where to save “$fileName”',
-      );
-    } catch (_) {
-      // Picker unavailable/failed — stop auto-prompting; manual Save still works.
-      if (!mounted) return;
-      setState(() => _dismissedRuns.add(run.id));
-      return;
-    }
-    if (!mounted) return;
-    if (dir == null || dir.isEmpty) {
-      setState(() => _dismissedRuns.add(run.id));
-      _showSnack('Backup ready — tap “Save” on the run to pick a folder before it expires.');
-      return;
-    }
-
-    final target = '$dir/$fileName';
-    final partPath = '$target.part';
-    try {
-      await client.downloadReadyBackupRun(
+    if (client == null) return;
+    setState(() => _savingRuns.add(run.id));
+    final fileName = safeFileName(
+      run.remoteFileName ?? 'papra-backup-${run.id}.papra-backup',
+    );
+    final result = await saveReadyBackupToDevice(
+      fileName: fileName,
+      download: (tempPath) => client.downloadReadyBackupRun(
         destinationId: _destination.id,
         runId: run.id,
-        savePath: partPath,
-      );
-      await File(partPath).rename(target);
-      _showSnack('Backup saved.');
-      await _load(silent: true);
-    } on PapraApiException catch (e) {
-      await deleteFileIfExists(partPath);
-      // dio wraps save-path write failures in a DioException whose `error` is
-      // the underlying FileSystemException (scoped storage) — don't retry
-      // those, the folder simply isn't writable from Dart.
-      final cause = e.cause;
-      final underlying = cause is DioException ? cause.error : cause;
-      if (underlying is IOException) {
-        _showSnack('Could not write to the selected folder.');
-        if (!mounted) return;
-        setState(() => _dismissedRuns.add(run.id));
-        return;
-      }
-      _showSnack('Could not save the backup file.');
-      // The claim may have raced the server registering the envelope — leave
-      // the run unclaimed so the next poll retries after the backoff.
-      _scheduleNextPoll();
-    } on FileSystemException {
-      await deleteFileIfExists(partPath);
-      _showSnack('Could not write to the selected folder.');
-      if (!mounted) return;
-      setState(() => _dismissedRuns.add(run.id));
-    } catch (_) {
-      await deleteFileIfExists(partPath);
-      _showSnack('Could not save the backup file.');
-      _scheduleNextPoll();
+        savePath: tempPath,
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _savingRuns.remove(run.id));
+    if (result.cancelled) return;
+    if (result.error != null) {
+      _showSnack(result.error!);
+      return;
     }
-  }
-
-  /// Manual entry point for a ready local run (e.g. after dismissing the
-  /// automatic picker).
-  Future<void> _saveReadyRun(PapraBackupRun run) async {
-    if (_claimingRuns.contains(run.id)) return;
-    _dismissedRuns.remove(run.id);
-    _lastClaimAttemptAt.remove(run.id);
-    _claimingRuns.add(run.id);
-    try {
-      await _claimLocalRun(run);
-    } finally {
-      _claimingRuns.remove(run.id);
-    }
+    _showSnack('Backup saved to your device.');
+    _load(silent: true);
   }
 
   Future<void> _restoreRun(PapraBackupRun run) async {
@@ -782,7 +695,7 @@ class _BackupDestinationScreenState extends ConsumerState<BackupDestinationScree
     final failed = run.status == 'failed';
     final inProgress = run.isInProgress;
     final readyToSave = run.status == 'ready_for_download';
-    final claiming = _claimingRuns.contains(run.id);
+    final saving = _savingRuns.contains(run.id);
     final progress = inProgress ? describeRunProgress(run) : null;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4),
@@ -859,8 +772,8 @@ class _BackupDestinationScreenState extends ConsumerState<BackupDestinationScree
             if (readyToSave && _destination.driver == 'local')
               PopupMenuItem(
                 value: 'save',
-                enabled: !claiming,
-                child: Text(claiming ? 'Saving…' : 'Save to device'),
+                enabled: !saving,
+                child: Text(saving ? 'Saving…' : 'Save to device'),
               ),
             if (canRestore) const PopupMenuItem(value: 'restore', child: Text('Restore')),
             if (run.status == 'succeeded')
