@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
@@ -16,6 +16,7 @@ import '../../core/storage/document_cache.dart';
 import '../../shared/utils/format.dart';
 import '../../shared/widgets/async_states.dart';
 import '../../shared/widgets/tag_chip.dart';
+import '../../core/local/file_channel.dart';
 import '../auth/auth_controller.dart';
 import '../auth/auth_state.dart';
 import 'batch_download.dart';
@@ -578,18 +579,17 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
     final client = ref.read(apiClientProvider);
     if (client == null) return;
 
-    final file = await FilePicker.pickFile(
-      type: FileType.any,
-      dialogTitle: 'Select a document to upload',
-    );
-    if (file == null) return;
-    if (!mounted) return;
-    final path = file.path;
-    if (path == null) {
-      _showSnack('Could not access the selected file.');
-      return;
+    try {
+      final file = await pickDocument();
+      if (file == null) return;
+      try {
+        if (mounted) await _importFile(file.path, file.name);
+      } finally {
+        await File(file.path).delete();
+      }
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Could not access the selected file.');
     }
-    await _importFile(path, file.name);
   }
 
   /// Photographs pages with the phone's own camera app and imports them as
@@ -628,6 +628,7 @@ class _DocumentsScreenState extends ConsumerState<DocumentsScreen> {
       }
       if (pages.isEmpty || !mounted) return;
 
+      _showSnack('Creating PDF from ${pages.length} page(s)…');
       final pdf = pw.Document();
       for (final bytes in pages) {
         pdf.addPage(pw.Page(

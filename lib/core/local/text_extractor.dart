@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:tesseract_ocr/ocr_engine_config.dart';
@@ -12,6 +13,9 @@ import 'package:tesseract_ocr/tesseract_ocr.dart';
 typedef TextExtractor = Future<String> Function(String path, String mimeType);
 
 const _ocrConfig = OCRConfig(language: 'ara+fra+eng');
+
+/// The page (1-based) and page count of the PDF being read.
+final ocrPage = ValueNotifier<(int, int)?>(null);
 
 /// A PDF page with less embedded text than this is treated as a scan.
 const _minTextPerPage = 20;
@@ -32,7 +36,9 @@ Future<String> _extractPdf(String path) async {
   final document = await PdfDocument.openFile(path);
   try {
     final text = StringBuffer();
-    for (final page in document.pages) {
+    final count = document.pages.length;
+    for (final (index, page) in document.pages.indexed) {
+      ocrPage.value = (index + 1, count);
       var pageText = (await page.loadText())?.fullText ?? '';
       if (pageText.trim().length < _minTextPerPage) {
         pageText = await _ocrPage(page);
@@ -41,6 +47,7 @@ Future<String> _extractPdf(String path) async {
     }
     return text.toString().trim();
   } finally {
+    ocrPage.value = null;
     await document.dispose();
   }
 }

@@ -74,11 +74,13 @@ class OfflineSnapshotController extends AsyncNotifier<OfflineSnapshotData?> {
     required String sourcePath,
     required String hexKek,
     void Function(String stage)? onStage,
+    void Function(double fraction)? onProgress,
   }) async {
     await ref.read(offlineSnapshotStoreProvider).importFromFile(
           sourcePath: sourcePath,
           hexKek: hexKek,
           onStage: onStage,
+          onProgress: onProgress,
         );
     await reload();
   }

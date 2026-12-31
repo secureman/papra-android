@@ -7,10 +7,10 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../features/offline/backup_decoder.dart';
 import 'backup_settings.dart';
+import 'file_channel.dart';
 import 'local_api_client.dart';
 
-/// Implemented natively: streaming file pick/save and the foreground service.
-const filesChannel = MethodChannel('papra/files');
+export 'file_channel.dart' show filesChannel;
 
 class BackupJob {
   const BackupJob({this.label, this.fraction, this.message, this.readyPath});
@@ -37,7 +37,18 @@ class BackupJobController extends Notifier<BackupJob> {
   String? _lastPhase;
 
   @override
-  BackupJob build() => const BackupJob();
+  BackupJob build() {
+    copyProgress.addListener(_onCopy);
+    ref.onDispose(() => copyProgress.removeListener(_onCopy));
+    return const BackupJob();
+  }
+
+  void _onCopy() {
+    final value = copyProgress.value;
+    if (value == null || !state.running) return;
+    final phase = _lastPhase == null || _lastPhase == 'Choosing file…' ? 'Copying file…' : _lastPhase!;
+    _progress(phase, value < 0 ? null : value);
+  }
 
   void _progress(String phase, double? fraction) {
     final percent = fraction == null ? -1 : (fraction * 100).clamp(0, 100).floor();
@@ -54,6 +65,7 @@ class BackupJobController extends Notifier<BackupJob> {
     if (state.running) return;
     state = BackupJob(label: title);
     _lastPercent = null;
+    _lastPhase = null;
     var outcome = const BackupJob();
     try {
       await filesChannel.invokeMethod('jobStart', {'text': title});
@@ -143,13 +155,19 @@ class BackupJobController extends Notifier<BackupJob> {
 
   Future<void> saveReadyBackup() async {
     final path = state.readyPath;
-    if (path == null) return;
+    if (path == null || state.running) return;
+    _lastPercent = null;
+    _lastPhase = 'Saving backup…';
+    state = const BackupJob(label: 'Saving backup…');
     try {
       final saved = await filesChannel.invokeMethod<bool>(
         'saveFile',
         {'path': path, 'name': path.split('/').last},
       );
-      if (saved != true) return;
+      if (saved != true) {
+        state = BackupJob(readyPath: path);
+        return;
+      }
       await File(path).delete();
       state = const BackupJob(message: 'Backup saved. Keep the key somewhere safe too.');
     } on PlatformException catch (e) {
@@ -163,6 +181,7 @@ class BackupJobController extends Notifier<BackupJob> {
       _run('Restoring…', (temp) async {
         String? picked;
         try {
+          _progress('Choosing file…', null);
           picked = await filesChannel.invokeMethod<String>('pickFile');
           if (picked == null) return const BackupJob();
           final target = Directory('${temp.path}/backup');

@@ -106,6 +106,7 @@ class OfflineSnapshotStore {
     required String sourcePath,
     required String hexKek,
     ImportProgress? onStage,
+    void Function(double fraction)? onProgress,
   }) async {
     final root = await _root();
     await root.create(recursive: true);
@@ -116,6 +117,7 @@ class OfflineSnapshotStore {
         hexKek: hexKek,
         targetDir: incoming.path,
         onStage: onStage,
+        onProgress: onProgress,
       );
       final docs = manifest['documents'];
       final meta = <String, dynamic>{

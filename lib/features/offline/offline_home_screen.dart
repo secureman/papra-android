@@ -1,12 +1,13 @@
 import 'dart:async';
+import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../shared/utils/format.dart';
 import '../../shared/widgets/async_states.dart';
 import 'backup_decoder.dart';
+import '../../core/local/file_channel.dart';
 import 'offline_providers.dart';
 import 'screens/offline_documents_view.dart';
 import 'screens/offline_folders_view.dart';
@@ -46,36 +47,34 @@ class _OfflineHomeScreenState extends ConsumerState<OfflineHomeScreen> {
       if (confirmed != true || !mounted) return;
     }
 
-    final PlatformFile picked;
+    final ({String path, String name}) picked;
     try {
-      final result = await FilePicker.pickFile(
-        type: FileType.any,
-        dialogTitle: 'Choose a Papra backup file',
-      );
+      final result = await pickDocument();
       if (result == null) return;
       picked = result;
     } catch (_) {
-      if (mounted) _showSnack('Could not open the file picker.');
+      if (mounted) _showSnack('Could not open the file.');
       return;
     }
     final path = picked.path;
-    if (path == null) {
-      _showSnack('Could not access the selected file.');
-      return;
-    }
     if (!mounted) return;
 
     final kek = await _promptForKek();
-    if (kek == null || !mounted) return;
+    if (kek == null || !mounted) {
+      await File(path).delete();
+      return;
+    }
 
     final stage = ValueNotifier<String>('Reading file…');
     unawaited(_showImportProgress(picked.name, stage));
     Object? failure;
+    var phase = stage.value;
     try {
       await ref.read(offlineSnapshotProvider.notifier).importBackup(
             sourcePath: path,
             hexKek: kek,
-            onStage: (s) => stage.value = s,
+            onStage: (s) => stage.value = phase = s,
+            onProgress: (f) => stage.value = '$phase ${(f * 100).floor()}%',
           );
     } on BackupDecodingException catch (e) {
       failure = e;
@@ -88,6 +87,7 @@ class _OfflineHomeScreenState extends ConsumerState<OfflineHomeScreen> {
       Navigator.of(context, rootNavigator: true).pop();
     }
     stage.dispose();
+    await File(path).delete();
     if (!mounted) return;
 
     if (failure is BackupDecodingException) {

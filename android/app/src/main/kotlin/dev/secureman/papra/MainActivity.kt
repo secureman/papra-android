@@ -10,27 +10,33 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
     private var pending: MethodChannel.Result? = null
     private var source: String? = null
+    private var keepName = false
+    private var channel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "papra/files")
-            .setMethodCallHandler { call, result ->
+        val files = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "papra/files")
+        channel = files
+        files.setMethodCallHandler { call, result ->
                 if (call.method.startsWith("job")) {
                     handleJob(call.method, call.argument<String>("text") ?: "", call.argument<Int>("percent"))
                     result.success(null)
                 } else if (call.method == "writeTo") {
                     writeTo(call.argument<String>("path")!!, call.argument<String>("uri")!!, result)
-                } else if (call.method !in listOf("saveFile", "pickFile", "chooseDestination")) {
+                } else if (call.method !in listOf("saveFile", "pickFile", "pickDocument", "chooseDestination")) {
                     result.notImplemented()
                 } else if (pending != null) {
                     result.error("busy", "Another file dialog is already open.", null)
-                } else if (call.method == "pickFile") {
+                } else if (call.method == "pickFile" || call.method == "pickDocument") {
                     pending = result
+                    keepName = call.method == "pickDocument"
                     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
                         .addCategory(Intent.CATEGORY_OPENABLE)
                         .setType("*/*")
@@ -107,7 +113,7 @@ class MainActivity : FlutterActivity() {
         thread {
             val error = runCatching {
                 contentResolver.openOutputStream(uri, "wt")!!.use { out ->
-                    File(path).inputStream().use { it.copyTo(out) }
+                    File(path).inputStream().use { copy(it, out, File(path).length()) }
                 }
             }.exceptionOrNull()
             runOnUiThread {
@@ -115,6 +121,29 @@ class MainActivity : FlutterActivity() {
                 if (error == null) result.success(true)
                 else result.error("save_failed", "Could not save the file.", null)
             }
+        }
+    }
+
+    /** Copies with a small buffer, telling Dart how far along it is. */
+    private fun copy(input: InputStream, output: OutputStream, total: Long) {
+        val buffer = ByteArray(256 * 1024)
+        var done = 0L
+        var last = -2
+        try {
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                output.write(buffer, 0, count)
+                done += count
+                val percent = if (total > 0) (done * 100 / total).toInt().coerceAtMost(100) else -1
+                if (percent != last) {
+                    last = percent
+                    val fraction = if (percent < 0) -1.0 else percent / 100.0
+                    runOnUiThread { channel?.invokeMethod("copyProgress", fraction) }
+                }
+            }
+        } finally {
+            runOnUiThread { channel?.invokeMethod("copyProgress", null) }
         }
     }
 
@@ -147,7 +176,7 @@ class MainActivity : FlutterActivity() {
         thread {
             val error = runCatching {
                 contentResolver.openOutputStream(Uri.parse(uri), "wt")!!.use { out ->
-                    File(path).inputStream().use { it.copyTo(out) }
+                    File(path).inputStream().use { copy(it, out, File(path).length()) }
                 }
             }.exceptionOrNull()
             runOnUiThread {
@@ -169,20 +198,41 @@ class MainActivity : FlutterActivity() {
             result.success(null)
             return
         }
+        val document = keepName
         thread {
             val copy = runCatching {
-                // Copies left by a killed restore can be hundreds of megabytes.
-                cacheDir.listFiles()?.filter { it.name.startsWith("picked") }?.forEach { it.delete() }
-                val target = File.createTempFile("picked", ".papra-backup", cacheDir)
+                var name = "backup.papra-backup"
+                var size = -1L
+                contentResolver.query(uri, null, null, null, null)?.use {
+                    if (it.moveToFirst()) {
+                        val n = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val z = it.getColumnIndex(OpenableColumns.SIZE)
+                        if (n >= 0) it.getString(n)?.let { value -> name = value.replace('/', '_') }
+                        if (z >= 0 && !it.isNull(z)) size = it.getLong(z)
+                    }
+                }
+                // Copies left by an earlier pick can be hundreds of megabytes. The
+                // two kinds are separate so a running restore keeps its file.
+                val prefix = if (document) "docpick" else "restorepick"
+                cacheDir.listFiles()?.filter { it.name.startsWith(prefix) }
+                    ?.forEach { it.deleteRecursively() }
+                val target = if (document) {
+                    val folder = File(cacheDir, "$prefix${System.currentTimeMillis()}")
+                    folder.mkdirs()
+                    File(folder, name)
+                } else {
+                    File.createTempFile(prefix, ".papra-backup", cacheDir)
+                }
                 try {
                     contentResolver.openInputStream(uri)!!.use { input ->
-                        target.outputStream().use { input.copyTo(it) }
+                        target.outputStream().use { copy(input, it, size) }
                     }
                 } catch (e: Exception) {
                     target.delete()
                     throw e
                 }
-                target.absolutePath
+                if (document) mapOf("path" to target.absolutePath, "name" to name)
+                else target.absolutePath
             }
             runOnUiThread {
                 pending = null

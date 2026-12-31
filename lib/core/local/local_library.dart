@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
@@ -12,6 +13,11 @@ import 'local_database.dart';
 import 'search_text.dart';
 import 'tagging.dart';
 import 'text_extractor.dart';
+
+typedef IndexingStatus = ({int done, int total, String name});
+
+/// Progress of the text recognition queue; null when it is empty.
+final indexingStatus = ValueNotifier<IndexingStatus?>(null);
 
 /// The on-device document library: SQLite for metadata, plain files for the
 /// originals (stored as `files/<documentId>`).
@@ -50,12 +56,33 @@ class LocalLibrary {
 
   /// One document at a time: OCR is heavy on a phone.
   void _queueIndexing(String id) {
-    _indexing = _indexing.then((_) => _index(id)).catchError((Object _) {});
+    _queued++;
+    _report();
+    _indexing = _indexing.then((_) => _index(id)).catchError((Object _) {}).whenComplete(() {
+      _indexed++;
+      _currentName = '';
+      _report();
+    });
+  }
+
+  var _queued = 0;
+  var _indexed = 0;
+  var _currentName = '';
+
+  void _report() {
+    if (_indexed == _queued) {
+      _queued = _indexed = 0;
+      indexingStatus.value = null;
+    } else {
+      indexingStatus.value = (done: _indexed, total: _queued, name: _currentName);
+    }
   }
 
   Future<void> _index(String id) async {
     final document = await getDocument(id);
     if (document == null) return;
+    _currentName = document.name;
+    _report();
     var content = document.content;
     var status = 1;
     if (content.isEmpty) {
@@ -107,6 +134,30 @@ class LocalLibrary {
     return latest;
   }
 
+  Future<String> _copyAndHash(
+    File source,
+    File target,
+    void Function(int done, int total)? onProgress,
+  ) async {
+    final total = await source.length();
+    var done = 0;
+    final hasher = Sha256().newHashSink();
+    final out = await target.open(mode: FileMode.write);
+    try {
+      await for (final chunk in source.openRead()) {
+        await out.writeFrom(chunk);
+        hasher.add(chunk);
+        done += chunk.length;
+        onProgress?.call(done, total);
+      }
+    } finally {
+      await out.close();
+    }
+    hasher.close();
+    final hash = await hasher.hash();
+    return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
   File _fileFor(String id) => File(p.join(_filesDir.path, id));
 
   static final _random = Random.secure();
@@ -122,10 +173,16 @@ class LocalLibrary {
   // ── Documents ─────────────────────────────────────────────────────────────
 
   /// Copies [sourcePath] into the library and returns the new document id.
-  Future<String> importFile(String sourcePath, String fileName, {String? folderId}) async {
+  Future<String> importFile(
+    String sourcePath,
+    String fileName, {
+    String? folderId,
+    void Function(int done, int total)? onProgress,
+  }) async {
     final id = _newId('doc');
-    final stored = await File(sourcePath).copy(_fileFor(id).path);
+    final stored = _fileFor(id);
     try {
+      final sha256 = await _copyAndHash(File(sourcePath), stored, onProgress);
       await _db.insert('documents', {
         'id': id,
         'name': fileName,
@@ -134,11 +191,11 @@ class LocalLibrary {
         'size': await stored.length(),
         'folder_id': folderId,
         'search_text': normalizeForSearch(fileName),
-        'sha256': await _hashOf(stored),
+        'sha256': sha256,
         'created_at': _now(),
       });
     } catch (_) {
-      await stored.delete();
+      if (await stored.exists()) await stored.delete();
       rethrow;
     }
     _queueIndexing(id);

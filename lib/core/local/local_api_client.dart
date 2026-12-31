@@ -114,9 +114,7 @@ class LocalApiClient implements ApiClient {
   }) =>
       _run((l) async {
         final id = await l.importFile(filePath, fileName,
-            folderId: (folderId?.isEmpty ?? true) ? null : folderId);
-        final size = await File(filePath).length();
-        onProgress?.call(size, size);
+            folderId: (folderId?.isEmpty ?? true) ? null : folderId, onProgress: onProgress);
         return id;
       });
 
