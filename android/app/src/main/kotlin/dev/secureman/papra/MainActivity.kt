@@ -2,6 +2,7 @@ package dev.secureman.papra
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -16,10 +17,16 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "papra/files")
             .setMethodCallHandler { call, result ->
-                if (call.method != "saveFile") {
+                if (call.method != "saveFile" && call.method != "pickFile") {
                     result.notImplemented()
                 } else if (pending != null) {
-                    result.error("busy", "Another file is being saved.", null)
+                    result.error("busy", "Another file dialog is already open.", null)
+                } else if (call.method == "pickFile") {
+                    pending = result
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*")
+                    startActivityForResult(intent, PICK_REQUEST)
                 } else {
                     pending = result
                     source = call.argument<String>("path")
@@ -33,6 +40,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == PICK_REQUEST) {
+            copyPicked(if (resultCode == Activity.RESULT_OK) data?.data else null)
+            return
+        }
         if (requestCode != SAVE_REQUEST) {
             super.onActivityResult(requestCode, resultCode, data)
             return
@@ -60,7 +71,39 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /** Streams the chosen document into the cache and returns its path. */
+    private fun copyPicked(uri: Uri?) {
+        val result = pending ?: return
+        if (uri == null) {
+            pending = null
+            result.success(null)
+            return
+        }
+        thread {
+            val copy = runCatching {
+                val target = File.createTempFile("picked", ".papra-backup", cacheDir)
+                try {
+                    contentResolver.openInputStream(uri)!!.use { input ->
+                        target.outputStream().use { input.copyTo(it) }
+                    }
+                } catch (e: Exception) {
+                    target.delete()
+                    throw e
+                }
+                target.absolutePath
+            }
+            runOnUiThread {
+                pending = null
+                copy.onSuccess { result.success(it) }
+                copy.onFailure {
+                    result.error("read_failed", "Could not read that file: ${it.message}", null)
+                }
+            }
+        }
+    }
+
     private companion object {
+        const val PICK_REQUEST = 4712
         const val SAVE_REQUEST = 4711
     }
 }

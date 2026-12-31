@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -66,6 +65,8 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
     String? status;
     try {
       status = await action();
+    } on PlatformException catch (e) {
+      status = e.message;
     } catch (e) {
       status = '$e';
     }
@@ -94,8 +95,7 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
       });
 
   Future<void> _import() => _guard(() async {
-        final file = await FilePicker.pickFile(type: FileType.any);
-        final path = file?.path;
+        final path = await _files.invokeMethod<String>('pickFile');
         if (path == null) return null;
         final typed = _importKey.text.trim();
         final temp = await (await getTemporaryDirectory()).createTemp('restore');
@@ -112,6 +112,7 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
               'Text recognition continues in the background.';
         } finally {
           await temp.delete(recursive: true);
+          await File(path).delete();
         }
       });
 
