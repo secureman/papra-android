@@ -374,7 +374,7 @@ class _TarSink extends ByteConversionSinkBase {
 
     if (name == 'manifest.json') {
       _manifestBytes = BytesBuilder();
-    } else if (name.startsWith('files/') && size > 0) {
+    } else if (name.startsWith('files/')) {
       // Entry names are sanitized server-side ([\w.-]); still guard against
       // traversal before writing to disk.
       final relative = name.substring('files/'.length).replaceAll('\\', '_').replaceAll('/', '_');

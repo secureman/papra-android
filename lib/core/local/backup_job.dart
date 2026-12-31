@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../features/offline/backup_decoder.dart';
 import 'backup_settings.dart';
+import 'backup_verify.dart';
 import 'file_channel.dart';
 import 'local_api_client.dart';
 
@@ -93,6 +94,55 @@ class BackupJobController extends Notifier<BackupJob> {
     }
   }
 
+  /// Opens a finished backup exactly as a restore would and checks every
+  /// file in it. Returns the damaged documents.
+  Future<List<String>> _check(String path, String key, Directory temp) async {
+    final target = Directory('${temp.path}/check');
+    var phase = 'Checking backup…';
+    _progress(phase, null);
+    try {
+      final manifest = await extractBackupToDirectory(
+        sourcePath: path,
+        hexKek: key,
+        targetDir: target.path,
+        onStage: (stage) => _progress(phase = 'Checking: $stage', null),
+        onProgress: (f) => _progress(phase, f),
+      );
+      return await damagedDocuments(
+        manifest,
+        target,
+        onProgress: (f) => _progress('Checking checksums…', f),
+      );
+    } finally {
+      if (await target.exists()) await target.delete(recursive: true);
+    }
+  }
+
+  static String _damagedText(List<String> names) =>
+      '${names.length} damaged: ${names.take(5).join(', ')}${names.length > 5 ? '…' : ''}';
+
+  Future<String> _sha256(String pathOrUri) async =>
+      (await filesChannel.invokeMethod<String>('sha256', {'path': pathOrUri}))!;
+
+  /// Checks a backup file without importing it.
+  Future<void> verify(String key) => _run('Verifying…', (temp) async {
+        String? picked;
+        try {
+          _progress('Choosing file…', null);
+          picked = await filesChannel.invokeMethod<String>('pickFile');
+          if (picked == null) return const BackupJob();
+          _progress('Computing SHA-256…', null);
+          final hash = await _sha256(picked);
+          final damaged = await _check(picked, key, temp);
+          return BackupJob(
+            message: '${damaged.isEmpty ? 'Backup is intact.' : _damagedText(damaged)}'
+                '\nSHA-256: $hash',
+          );
+        } finally {
+          if (picked != null) await File(picked).delete();
+        }
+      });
+
   Future<void> createBackup(LocalApiClient client, String key) =>
       _run('Creating backup…', (temp) async {
         final date = DateTime.now().toIso8601String().substring(0, 10);
@@ -102,6 +152,10 @@ class BackupJobController extends Notifier<BackupJob> {
               path,
               onProgress: (f) => _progress('Creating backup…', f),
             ));
+        final damaged = await _check(path, key, temp);
+        if (damaged.isNotEmpty) {
+          return BackupJob(message: 'Backup not made. ${_damagedText(damaged)}');
+        }
         // Android won't open the save dialog from the background.
         return BackupJob(readyPath: path, message: 'Backup ready. Open Papra to save it.');
       });
@@ -123,10 +177,23 @@ class BackupJobController extends Notifier<BackupJob> {
                 path,
                 onProgress: (f) => _progress('Creating backup…', f),
               ));
+          // Never overwrite the last good backup with a bad one.
+          final damaged = await _check(path, key, temp);
+          if (damaged.isNotEmpty) {
+            return BackupJob(message: 'Backup not replaced. ${_damagedText(damaged)}');
+          }
+          _progress('Computing SHA-256…', null);
+          final hash = await _sha256(path);
           _progress('Copying to ${destination.name}…', null);
           await filesChannel.invokeMethod('writeTo', {'path': path, 'uri': destination.uri});
+          _progress('Checking the copy…', null);
+          if (await _sha256(destination.uri) != hash) {
+            return const BackupJob(
+              message: 'The copy does not match the backup. Run it again.',
+            );
+          }
           await settings.setLastSuccess(started);
-          return BackupJob(message: 'Backed up to ${destination.name}.');
+          return BackupJob(message: 'Backed up and verified: ${destination.name}\nSHA-256: $hash');
         } finally {
           if (await temp.exists()) await temp.delete(recursive: true);
         }
@@ -160,16 +227,24 @@ class BackupJobController extends Notifier<BackupJob> {
     _lastPhase = 'Saving backup…';
     state = const BackupJob(label: 'Saving backup…');
     try {
-      final saved = await filesChannel.invokeMethod<bool>(
+      final saved = await filesChannel.invokeMethod<String>(
         'saveFile',
         {'path': path, 'name': path.split('/').last},
       );
-      if (saved != true) {
+      if (saved == null) {
         state = BackupJob(readyPath: path);
         return;
       }
+      _progress('Checking the copy…', null);
+      final hash = await _sha256(path);
+      if (await _sha256(saved) != hash) {
+        state = BackupJob(readyPath: path, message: 'The saved copy does not match. Save it again.');
+        return;
+      }
       await File(path).delete();
-      state = const BackupJob(message: 'Backup saved. Keep the key somewhere safe too.');
+      state = BackupJob(
+        message: 'Saved and verified. Keep the key somewhere safe too.\nSHA-256: $hash',
+      );
     } on PlatformException catch (e) {
       state = BackupJob(readyPath: path, message: e.message);
     }
@@ -198,6 +273,11 @@ class BackupJobController extends Notifier<BackupJob> {
           );
           await File(picked).delete();
           picked = null;
+          final damaged = await damagedDocuments(
+            manifest,
+            target,
+            onProgress: (f) => _progress('Checking checksums…', f),
+          );
           final result = await client.withLibrary((l) => l.importExtractedBackup(
                 manifest,
                 target,
@@ -205,7 +285,8 @@ class BackupJobController extends Notifier<BackupJob> {
               ));
           return BackupJob(
             message: 'Imported ${result.imported}, skipped ${result.skipped}. '
-                'Text recognition continues while the app is open.',
+                'Text recognition continues while the app is open.'
+                '${damaged.isEmpty ? '' : '\nNot imported, ${_damagedText(damaged)}'}',
           );
         } finally {
           if (await temp.exists()) await temp.delete(recursive: true);

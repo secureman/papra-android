@@ -99,6 +99,13 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
         .restore(_client, typed.isEmpty ? _backupKey! : typed);
   }
 
+  Future<void> _verify() {
+    final typed = _importKey.text.trim();
+    return ref
+        .read(backupJobProvider.notifier)
+        .verify(typed.isEmpty ? _backupKey! : typed);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -184,6 +191,11 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
             onPressed: job.running || key == null ? null : _import,
             child: const Text('Choose .papra-backup'),
           ),
+          TextButton.icon(
+            onPressed: job.running || key == null ? null : _verify,
+            icon: const Icon(Icons.verified_outlined),
+            label: const Text('Verify a backup without importing'),
+          ),
           if (job.running) ...[
             const SizedBox(height: 16),
             LinearProgressIndicator(value: job.fraction),
@@ -193,7 +205,7 @@ class _LibraryBackupScreenState extends ConsumerState<LibraryBackupScreen> {
             const Text('You can leave the app, but don\'t swipe it away.'),
           ],
           if (job.message != null)
-            Padding(padding: const EdgeInsets.only(top: 16), child: Text(job.message!)),
+            Padding(padding: const EdgeInsets.only(top: 16), child: SelectableText(job.message!)),
           if (job.readyPath != null)
             FilledButton(
               onPressed: () => ref.read(backupJobProvider.notifier).saveReadyBackup(),

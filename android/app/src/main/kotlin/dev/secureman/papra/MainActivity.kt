@@ -12,6 +12,8 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
@@ -30,6 +32,8 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 } else if (call.method == "writeTo") {
                     writeTo(call.argument<String>("path")!!, call.argument<String>("uri")!!, result)
+                } else if (call.method == "sha256") {
+                    sha256(call.argument<String>("path")!!, result)
                 } else if (call.method !in listOf("saveFile", "pickFile", "pickDocument", "chooseDestination")) {
                     result.notImplemented()
                 } else if (pending != null) {
@@ -106,7 +110,7 @@ class MainActivity : FlutterActivity() {
         val uri = data?.data
         if (resultCode != Activity.RESULT_OK || uri == null || path == null) {
             pending = null
-            result.success(false)
+            result.success(null)
             return
         }
         // Stream the copy off the main thread.
@@ -118,8 +122,34 @@ class MainActivity : FlutterActivity() {
             }.exceptionOrNull()
             runOnUiThread {
                 pending = null
-                if (error == null) result.success(true)
+                if (error == null) result.success(uri.toString())
                 else result.error("save_failed", "Could not save the file.", null)
+            }
+        }
+    }
+
+    /** Hashes a file path or content URI. */
+    private fun sha256(path: String, result: MethodChannel.Result) {
+        thread {
+            val hash = runCatching {
+                val digest = MessageDigest.getInstance("SHA-256")
+                val (input, size) = if (path.startsWith("content:")) {
+                    contentResolver.openInputStream(Uri.parse(path))!! to -1L
+                } else {
+                    File(path).inputStream() to File(path).length()
+                }
+                val discard = object : OutputStream() {
+                    override fun write(b: Int) {}
+                    override fun write(b: ByteArray, off: Int, len: Int) {}
+                }
+                input.use { copy(it, DigestOutputStream(discard, digest), size) }
+                digest.digest().joinToString("") { "%02x".format(it) }
+            }
+            runOnUiThread {
+                hash.onSuccess { result.success(it) }
+                hash.onFailure {
+                    result.error("verify_failed", "Could not read the file to verify it: ${it.message}", null)
+                }
             }
         }
     }

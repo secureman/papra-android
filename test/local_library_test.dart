@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:papra_android/core/local/backup_verify.dart';
 import 'package:papra_android/core/local/backup_writer.dart';
 import 'package:papra_android/core/local/local_library.dart';
 import 'package:papra_android/core/local/search_text.dart';
@@ -116,6 +117,7 @@ void main() {
 
     final second = await LocalLibrary.open(Directory('${root.path}/second'),
         factory: databaseFactoryFfi, extract: fakeExtract);
+    expect(await damagedDocuments(manifest, target), isEmpty);
     expect(await second.importExtractedBackup(manifest, target), (imported: 2, skipped: 0));
     expect(await second.importExtractedBackup(manifest, target), (imported: 0, skipped: 2));
     final restored = (await second.listDocuments()).documents.single;
